@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import * as chrono from 'chrono-node';
 import {
   ActionRowBuilder,
@@ -578,6 +579,16 @@ function isWithinBackedOutWindow(event, nowUnix = Math.floor(Date.now() / 1000))
 }
 
 function handleSignupAction(eventId, action, userId, hasSherpaRole, displayName = null) {
+  const previousStatus = loadStore().signups?.[eventId]?.[userId]?.status ?? null;
+  return withSignupAudit(
+    eventId,
+    userId,
+    previousStatus,
+    applySignupAction(eventId, action, userId, hasSherpaRole, displayName)
+  );
+}
+
+function applySignupAction(eventId, action, userId, hasSherpaRole, displayName = null) {
   const store = loadStore();
   const event = store.events[eventId];
   if (!event) return { ok: false, message: 'Event no longer exists.' };
@@ -687,6 +698,18 @@ function handleSignupAction(eventId, action, userId, hasSherpaRole, displayName 
   return { ok: false, message: 'Unknown signup action.' };
 }
 
+// Adds before/after signup status (for the audit log) to a signup result.
+function withSignupAudit(eventId, userId, previousStatus, result) {
+  if (!result?.ok) return result;
+  const entry = loadStore().signups?.[eventId]?.[userId] ?? null;
+  return {
+    ...result,
+    previousStatus,
+    newStatus: entry?.status ?? null,
+    isSherpa: entry?.is_sherpa === 1,
+  };
+}
+
 function adminAddUserToSlot(eventId, targetUserId, targetSlot, targetHasSherpaRole, targetDisplayName = null) {
   const store = loadStore();
   const event = store.events[eventId];
@@ -697,6 +720,12 @@ function adminAddUserToSlot(eventId, targetUserId, targetSlot, targetHasSherpaRo
   const existing = signupsMap[targetUserId];
   const resolvedName = targetDisplayName || existing?.display_name || null;
   let promotedUserId = null;
+  const previousStatus = existing?.status ?? null;
+  const auditInfo = () => ({
+    previousStatus,
+    newStatus: signupsMap[targetUserId]?.status ?? null,
+    isSherpa: signupsMap[targetUserId]?.is_sherpa === 1,
+  });
 
   if (targetSlot === 'fillers') {
     const wasAccepted = existing?.status === 'accepted';
@@ -723,6 +752,7 @@ function adminAddUserToSlot(eventId, targetUserId, targetSlot, targetHasSherpaRo
         ? `Added <@${targetUserId}> to **Fillers** as \`(moved)\`.`
         : `Added <@${targetUserId}> to **Fillers**.`,
       promotedUserId,
+      ...auditInfo(),
     };
   }
 
@@ -732,7 +762,13 @@ function adminAddUserToSlot(eventId, targetUserId, targetSlot, targetHasSherpaRo
       existing.display_name = resolvedName;
       saveStore(store);
     }
-    return { ok: true, message: `<@${targetUserId}> is already in **Accepted**.`, promotedUserId: null };
+    return {
+      ok: true,
+      message: `<@${targetUserId}> is already in **Accepted**.`,
+      promotedUserId: null,
+      unchanged: true,
+      ...auditInfo(),
+    };
   }
 
   const acceptedCount = Object.values(signupsMap).filter((s) => s.status === 'accepted').length;
@@ -758,6 +794,7 @@ function adminAddUserToSlot(eventId, targetUserId, targetSlot, targetHasSherpaRo
         ? `Added <@${targetUserId}> to **Accepted**${sherpaFlag ? ' (Sherpa)' : ''}.`
         : `Accepted is full — added <@${targetUserId}> to the **Waitlist**${sherpaFlag ? ' (Sherpa)' : ''}.`,
     promotedUserId: null,
+    ...auditInfo(),
   };
 }
 
@@ -782,7 +819,7 @@ function adminRemoveUser(eventId, userId) {
   }
 
   saveStore(store);
-  return { ok: true, message: `Removed <@${userId}> from **${oldStatus}**.`, promotedUserId };
+  return { ok: true, message: `Removed <@${userId}> from **${oldStatus}**.`, promotedUserId, previousStatus: oldStatus };
 }
 
 function getDueEvents(nowUnix) {
@@ -1567,6 +1604,302 @@ async function createThreadAndNotifyAt15Min(client, eventId) {
   }
 }
 
+
+// ============================================================================
+// AUDIT LOG THREADS (one thread per published event in the audit channel)
+// ============================================================================
+// Channel "✨│discord-updates" (Staff category). Override with AUDIT_CHANNEL_ID;
+// set AUDIT_CHANNEL_ID=off (or disabled/none/0) to turn audit threads off.
+const DEFAULT_AUDIT_CHANNEL_ID = '1330693999597715486';
+const AUDIT_DISABLED_VALUES = new Set(['off', 'disabled', 'none', 'false', '0']);
+const auditQueues = new Map();
+
+function getAuditChannelId() {
+  const raw = (process.env.AUDIT_CHANNEL_ID ?? '').trim();
+  if (!raw) return DEFAULT_AUDIT_CHANNEL_ID;
+  if (AUDIT_DISABLED_VALUES.has(raw.toLowerCase())) return null;
+  return raw;
+}
+
+// The mapping event ID -> audit thread ID lives in a small JSON file in the same
+// folder as events.json. events.json is a symlink to /data/events.json in Docker,
+// so resolve it to land in the persisted /data folder.
+function getAuditMapFile() {
+  if (process.env.AUDIT_THREADS_FILE) return process.env.AUDIT_THREADS_FILE;
+  let dir = path.dirname(path.resolve(DB_FILE));
+  try {
+    dir = path.dirname(fs.realpathSync(DB_FILE));
+  } catch {
+    // events.json not created yet; fall back to the working directory
+  }
+  return path.join(dir, 'audit_threads.json');
+}
+
+function loadAuditMap() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(getAuditMapFile(), 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveAuditMap(map) {
+  const file = getAuditMapFile();
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(map, null, 2));
+  fs.renameSync(tmp, file);
+}
+
+function setAuditThreadId(eventId, threadId) {
+  const map = loadAuditMap();
+  map[eventId] = { thread_id: threadId, created_at: Math.floor(Date.now() / 1000) };
+  saveAuditMap(map);
+}
+
+function removeAuditMapping(eventId) {
+  try {
+    const map = loadAuditMap();
+    if (!(eventId in map)) return;
+    delete map[eventId];
+    saveAuditMap(map);
+  } catch (err) {
+    console.error(`[audit] Could not update audit mapping for event ${eventId}:`, err?.message ?? err);
+  }
+}
+
+// Drop mappings for events that are no longer active and were mapped over 30 days
+// ago (e.g. an event removed outside the bot). Runs once on startup.
+function pruneAuditMap() {
+  try {
+    if (!fs.existsSync(getAuditMapFile())) return;
+    const map = loadAuditMap();
+    const active = loadStore().events ?? {};
+    const cutoff = Math.floor(Date.now() / 1000) - 30 * 24 * 3600;
+    let changed = false;
+    for (const [eventId, entry] of Object.entries(map)) {
+      if (!active[eventId] && (entry?.created_at ?? 0) < cutoff) {
+        delete map[eventId];
+        changed = true;
+      }
+    }
+    if (changed) saveAuditMap(map);
+  } catch (err) {
+    console.error('[audit] Could not prune audit mapping:', err?.message ?? err);
+  }
+}
+
+function auditUser(userId, name = null) {
+  const clean = escapeMarkdownLinkText(name);
+  return clean ? `**${clean}** (<@${userId}>)` : `<@${userId}>`;
+}
+
+function auditSlotName(status) {
+  return (
+    { accepted: 'Accepted', waitlist: 'Waitlist', fillers: 'Fillers', backed_out: 'Backed-out' }[status] ??
+    String(status ?? 'unknown')
+  );
+}
+
+function auditTime(unixSeconds = Math.floor(Date.now() / 1000)) {
+  return `<t:${unixSeconds}:f>`;
+}
+
+function truncateAuditText(text, max = 300) {
+  const s = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+function buildAuditThreadName(event) {
+  const suffix = ` · ${event.id}`;
+  const title = String(event.title ?? 'Event').replace(/\s+/g, ' ').trim() || 'Event';
+  return `📋 ${title.slice(0, 100 - 3 - suffix.length)}${suffix}`;
+}
+
+function buildAuditCreatedMessage(event, { late = false } = {}) {
+  const cap = event.accepted_cap > 0 ? String(event.accepted_cap) : 'No limit';
+  const tag = event.tag_option === 'raids' || event.tag_option === 'dungeons' ? `@${event.tag_option}` : 'None';
+  const lines = [
+    late
+      ? `📋 **Audit log started** for **${escapeMarkdownLinkText(event.title)}** (event \`${event.id}\`, originally published ${auditTime(event.created_at)})`
+      : `🆕 ${auditTime()} — **Event created** by ${auditUser(event.host_id)}`,
+    `**Title:** ${escapeMarkdownLinkText(event.title)}`,
+    `**When:** <t:${event.start_unix}:F> (${truncateAuditText(event.when_raw, 100)})`,
+    `**Accepted cap:** ${cap}`,
+    `**Tag:** ${tag}`,
+    `**Channel:** <#${event.channel_id}>`,
+    `**Description:** ${truncateAuditText(event.description, 500)}`,
+  ];
+  return lines.join('\n');
+}
+
+async function fetchAuditChannel(client) {
+  const channelId = getAuditChannelId();
+  if (!channelId) return null;
+  const channel = await client.channels.fetch(channelId).catch((err) => {
+    console.error(`[audit] Could not fetch audit channel ${channelId}:`, err?.message ?? err);
+    return null;
+  });
+  if (!channel) return null;
+  if (channel.type !== ChannelType.GuildText && channel.type !== ChannelType.GuildAnnouncement) {
+    console.error(`[audit] Audit channel ${channelId} is not a text channel (type ${channel.type}).`);
+    return null;
+  }
+  return channel;
+}
+
+async function createAuditThread(client, event, { late = false } = {}) {
+  const channel = await fetchAuditChannel(client);
+  if (!channel) return null;
+  const thread = await channel.threads
+    .create({
+      name: buildAuditThreadName(event),
+      autoArchiveDuration: 10080,
+      type: ChannelType.PublicThread,
+      reason: `Audit log for event ${event.id}`,
+    })
+    .catch((err) => {
+      console.error(`[audit] Could not create audit thread for event ${event.id}:`, err?.message ?? err);
+      return null;
+    });
+  if (!thread) return null;
+  try {
+    setAuditThreadId(event.id, thread.id);
+  } catch (err) {
+    console.error(`[audit] Could not save audit thread mapping for event ${event.id}:`, err?.message ?? err);
+  }
+  await thread
+    .send({ content: buildAuditCreatedMessage(event, { late }), allowedMentions: { parse: [] } })
+    .catch((err) => console.error(`[audit] Could not post to audit thread ${thread.id}:`, err?.message ?? err));
+  return thread;
+}
+
+async function fetchAuditThread(client, threadId) {
+  const thread = await client.channels.fetch(threadId).catch(() => null);
+  return thread && thread.isThread() ? thread : null;
+}
+
+// Queue audit work per event so entries are posted in the order actions happened,
+// and so audit failures can never throw into event handling.
+function queueAuditTask(eventId, task) {
+  const prev = auditQueues.get(eventId) ?? Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(task)
+    .catch((err) => console.error(`[audit] Audit logging failed for event ${eventId}:`, err?.message ?? err));
+  auditQueues.set(eventId, next);
+  next.finally(() => {
+    if (auditQueues.get(eventId) === next) auditQueues.delete(eventId);
+  });
+  return next;
+}
+
+function auditEventCreated(client, eventId) {
+  if (!getAuditChannelId()) return Promise.resolve();
+  return queueAuditTask(eventId, async () => {
+    const event = loadStore().events?.[eventId];
+    if (!event) return;
+    await createAuditThread(client, event);
+  });
+}
+
+// lines: array of strings (without timestamp) — posted as one message.
+// final: true for completion/deletion; posts the last line and forgets the mapping.
+function auditLog(client, eventId, lines, { final = false, eventSnapshot = null } = {}) {
+  if (!getAuditChannelId()) return Promise.resolve();
+  const textLines = (Array.isArray(lines) ? lines : [lines]).filter(Boolean);
+  if (textLines.length === 0) return Promise.resolve();
+  return queueAuditTask(eventId, async () => {
+    let thread = null;
+    const mappedId = loadAuditMap()[eventId]?.thread_id ?? null;
+    if (mappedId) {
+      thread = await fetchAuditThread(client, mappedId);
+      if (!thread) {
+        console.error(`[audit] Audit thread ${mappedId} for event ${eventId} is missing; recreating it.`);
+      }
+    }
+    if (!thread) {
+      const event = eventSnapshot ?? loadStore().events?.[eventId] ?? null;
+      if (!event) {
+        console.error(`[audit] No audit thread and no event record for event ${eventId}; skipping.`);
+        return;
+      }
+      thread = await createAuditThread(client, event, { late: true });
+      if (!thread) return;
+    }
+    if (thread.archived) {
+      await thread.setArchived(false, 'New audit entry').catch(() => {});
+    }
+    const stamp = auditTime();
+    const content = textLines.map((l) => `${stamp} — ${l}`).join('\n').slice(0, 2000);
+    await thread
+      .send({ content, allowedMentions: { parse: [] } })
+      .catch((err) => console.error(`[audit] Could not post to audit thread ${thread.id}:`, err?.message ?? err));
+    if (final) removeAuditMapping(eventId);
+  });
+}
+
+function describeSignupAudit(userId, displayName, before, after, sherpa) {
+  const who = auditUser(userId, displayName);
+  const sherpaNote = sherpa ? ' (Sherpa 📖)' : '';
+  if (after === null) {
+    return `➖ ${who} **left** the event (was in **${auditSlotName(before)}**)`;
+  }
+  if (before === null) {
+    return `➕ ${who} **signed up** → **${auditSlotName(after)}**${sherpaNote}`;
+  }
+  if (before === after) {
+    return `🔁 ${who} re-selected **${auditSlotName(after)}**`;
+  }
+  if (after === 'backed_out') {
+    return `🚫 ${who} **left Accepted** within 30 minutes of the start → moved to **Backed-out**`;
+  }
+  if (before === 'backed_out') {
+    return `➕ ${who} **rejoined** from **Backed-out** → **${auditSlotName(after)}**${sherpaNote}`;
+  }
+  return `🔀 ${who} **moved** from **${auditSlotName(before)}** to **${auditSlotName(after)}**${sherpaNote}`;
+}
+
+function describeAdminAddAudit(actorId, actorName, targetId, targetName, before, after, sherpa) {
+  const actor = auditUser(actorId, actorName);
+  const target = auditUser(targetId, targetName);
+  const sherpaNote = sherpa ? ' (Sherpa 📖)' : '';
+  if (before === null) {
+    return `👥 ${actor} **added** ${target} → **${auditSlotName(after)}**${sherpaNote}`;
+  }
+  if (before === after) {
+    return `👥 ${actor} re-added ${target} to **${auditSlotName(after)}** (no change)`;
+  }
+  return `👥 ${actor} **moved** ${target} from **${auditSlotName(before)}** to **${auditSlotName(after)}**${sherpaNote}`;
+}
+
+function describePromotionAudit(promotedUserId, store, eventId) {
+  const name = store?.signups?.[eventId]?.[promotedUserId]?.display_name ?? null;
+  return `⬆️ ${auditUser(promotedUserId, name)} was **automatically promoted** from **Waitlist** to **Accepted**`;
+}
+
+function describeEventEditAudit(actorId, actorName, before, after) {
+  const changes = [];
+  if (before.title !== after.title) {
+    changes.push(`• Title: "${truncateAuditText(before.title, 150)}" → "${truncateAuditText(after.title, 150)}"`);
+  }
+  if (before.start_unix !== after.start_unix || before.when_raw !== after.when_raw) {
+    changes.push(`• When: <t:${before.start_unix}:F> → <t:${after.start_unix}:F>`);
+  }
+  if ((before.description ?? '') !== (after.description ?? '')) {
+    changes.push(
+      `• Description: "${truncateAuditText(before.description, 200)}" → "${truncateAuditText(after.description, 200)}"`
+    );
+  }
+  if ((before.accepted_cap ?? 0) !== (after.accepted_cap ?? 0)) {
+    const fmt = (c) => (c > 0 ? String(c) : 'No limit');
+    changes.push(`• Accepted cap: ${fmt(before.accepted_cap)} → ${fmt(after.accepted_cap)}`);
+  }
+  const actor = auditUser(actorId, actorName);
+  if (changes.length === 0) return `✏️ ${actor} saved the event details with **no changes**`;
+  return [`✏️ ${actor} **edited** the event:`, ...changes].join('\n');
+}
+
 // ============================================================================
 // 5. DISCORD CLIENT & INTERACTION HANDLERS
 // ============================================================================
@@ -1588,6 +1921,7 @@ client.on(Events.MessageCreate, async (message) => {
 
 client.once(Events.ClientReady, async (readyClient) => {
   console.log(`Logged in as ${readyClient.user.tag}`);
+  pruneAuditMap();
 
   const activeChannels = getEventChannelIds();
   for (const chId of activeChannels) {
@@ -1601,6 +1935,12 @@ client.once(Events.ClientReady, async (readyClient) => {
     for (const ev of dueEvents) {
       markEventReminded(ev.id);
       await createThreadAndNotifyAt15Min(client, ev.id);
+      const lobbyThreadId = loadStore().events?.[ev.id]?.thread_id ?? null;
+      auditLog(
+        client,
+        ev.id,
+        `⏰ **Automatic:** 15-minute reminder posted${lobbyThreadId ? ` (lobby thread <#${lobbyThreadId}>)` : ''}.`
+      );
     }
   }, 30_000);
 });
@@ -1654,6 +1994,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
       const acceptedCap = capRaw ? Math.max(0, Math.min(100, parseInt(capRaw, 10) || 0)) : 0;
 
+      const beforeEdit = { ...data.event };
       updatePublishedEvent(targetId, {
         title,
         when_raw: whenRaw,
@@ -1661,6 +2002,17 @@ client.on(Events.InteractionCreate, async (interaction) => {
         description,
         accepted_cap: acceptedCap,
       });
+      auditLog(
+        client,
+        targetId,
+        describeEventEditAudit(interaction.user.id, getActorDisplayName(interaction), beforeEdit, {
+          title,
+          when_raw: whenRaw,
+          start_unix: startUnix,
+          description,
+          accepted_cap: acceptedCap,
+        })
+      );
 
       await reorderChannelEventsDescending(client, data.event.channel_id, interaction.guild);
 
@@ -1822,6 +2174,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     const stateKey = `${eventId}:${interaction.user.id}`;
     const selectedSlot = pendingAttendeeAdds.get(stateKey) ?? 'accepted';
 
+    const beforeTarget = data.signups.find((s) => s.user_id === targetUserId) ?? null;
     const res =
       selectedSlot === 'remove'
         ? adminRemoveUser(eventId, targetUserId)
@@ -1832,6 +2185,30 @@ client.on(Events.InteractionCreate, async (interaction) => {
             targetHasSherpaRole,
             targetDisplayName
           );
+    if (res.ok && !res.unchanged) {
+      const actorName = getActorDisplayName(interaction);
+      const targetName = targetDisplayName || beforeTarget?.display_name || null;
+      const auditLines = [];
+      if (selectedSlot === 'remove') {
+        auditLines.push(
+          `👥 ${auditUser(interaction.user.id, actorName)} **removed** ${auditUser(targetUserId, targetName)} from **${auditSlotName(res.previousStatus)}** (Manage Attendees)`
+        );
+      } else {
+        auditLines.push(
+          `${describeAdminAddAudit(
+            interaction.user.id,
+            actorName,
+            targetUserId,
+            targetName,
+            res.previousStatus ?? null,
+            res.newStatus,
+            res.isSherpa
+          )} (Manage Attendees)`
+        );
+      }
+      if (res.promotedUserId) auditLines.push(describePromotionAudit(res.promotedUserId, loadStore(), eventId));
+      auditLog(client, eventId, auditLines);
+    }
     if (!res.ok) {
       await interaction.reply({ content: res.message, flags: MessageFlags.Ephemeral });
       return;
@@ -1949,6 +2326,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
         created_at: Math.floor(Date.now() / 1000),
       });
 
+      auditEventCreated(client, eventId);
+
       await reorderChannelEventsDescending(client, draft.channelId, interaction.guild, eventId);
 
       await interaction.update({
@@ -2033,6 +2412,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
 
     if (action === 'confirm_complete') {
+      const beforeArchive = getEventWithDetails(eventId);
       const archived = archiveEventRecord(eventId, interaction.user.id);
       if (!archived) {
         await interaction.update({
@@ -2062,6 +2442,17 @@ client.on(Events.InteractionCreate, async (interaction) => {
         if (eventMsg) {
           await eventMsg.delete().catch(() => {});
         }
+      }
+
+      {
+        const finalSignups = beforeArchive?.signups ?? [];
+        const count = (st) => finalSignups.filter((x) => x.status === st).length;
+        auditLog(
+          client,
+          eventId,
+          `🏁 **Event completed and archived** by ${auditUser(interaction.user.id, getActorDisplayName(interaction))}. Final sign-ups: Accepted ${count('accepted')}, Fillers ${count('fillers')}, Waitlist ${count('waitlist')}, Backed-out ${count('backed_out')}. This audit thread stays open for reference.`,
+          { final: true, eventSnapshot: archived }
+        );
       }
 
       await reorderChannelEventsDescending(client, archived.channel_id, interaction.guild);
@@ -2103,7 +2494,16 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
 
     if (action === 'confirm_delete') {
+      const beforeDelete = getEventWithDetails(eventId);
       const removed = deleteEventRecord(eventId);
+      if (removed) {
+        auditLog(
+          client,
+          eventId,
+          `🗑️ **Event deleted** by ${auditUser(interaction.user.id, getActorDisplayName(interaction))} (${beforeDelete?.signups?.length ?? 0} sign-up(s) removed with it). This audit thread stays open for reference.`,
+          { final: true, eventSnapshot: removed }
+        );
+      }
       const channel = await client.channels.fetch(removed.channel_id).catch(() => null);
 
       if (removed.thread_id && channel) {
@@ -2154,7 +2554,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return;
     }
 
+    const clearTargetBefore = data.signups.find((s) => s.user_id === targetUser.id) ?? null;
     const res = adminRemoveUser(eventId, targetUser.id);
+    if (res.ok) {
+      const clearLines = [
+        `🧹 ${auditUser(interaction.user.id, getActorDisplayName(interaction))} **cleared** ${auditUser(targetUser.id, targetUser.globalName ?? clearTargetBefore?.display_name ?? null)} from **${auditSlotName(res.previousStatus)}** (/event-clear)`,
+      ];
+      if (res.promotedUserId) clearLines.push(describePromotionAudit(res.promotedUserId, loadStore(), eventId));
+      auditLog(client, eventId, clearLines);
+    }
     if (!res.ok) {
       await interaction.reply({ content: res.message, flags: MessageFlags.Ephemeral });
       return;
@@ -2207,6 +2615,20 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return;
     }
 
+    {
+      const signupLines = [
+        describeSignupAudit(
+          interaction.user.id,
+          actorDisplayName,
+          result.previousStatus ?? null,
+          result.newStatus ?? null,
+          result.isSherpa
+        ),
+      ];
+      if (result.promotedUserId) signupLines.push(describePromotionAudit(result.promotedUserId, loadStore(), eventId));
+      auditLog(client, eventId, signupLines);
+    }
+
     // Keep any other participants' display names up to date if already cached in guild
     if (interaction.guild) {
       const freshData = getEventWithDetails(eventId);
@@ -2240,4 +2662,19 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
 });
 
-client.login(process.env.DISCORD_TOKEN);
+if (!process.argv.includes('--no-login')) {
+  client.login(process.env.DISCORD_TOKEN);
+}
+
+// Exported for tests (import with --no-login so the bot does not connect).
+export {
+  client,
+  handleSignupAction,
+  adminAddUserToSlot,
+  adminRemoveUser,
+  auditLog,
+  auditEventCreated,
+  getAuditMapFile,
+  loadAuditMap,
+  buildAuditThreadName,
+};
