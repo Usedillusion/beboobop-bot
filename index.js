@@ -421,20 +421,34 @@ function formatParticipantLabel(signup) {
   return `<@${signup.user_id}>`;
 }
 
+function normalizeEventChannels(store) {
+  const configured = (process.env.EVENTS_CHANNEL_ID ?? '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+  store.event_channels = [...new Set([
+    ...(Array.isArray(store.event_channels) ? store.event_channels : []),
+    ...Object.values(store.events ?? {}).map((ev) => ev?.channel_id),
+    ...configured,
+  ].filter(Boolean))];
+  return store;
+}
+
 function loadStore() {
   if (!fs.existsSync(DB_FILE)) {
-    const initial = { events: {}, signups: {} };
+    const initial = normalizeEventChannels({ events: {}, signups: {}, event_channels: [] });
     fs.writeFileSync(DB_FILE, JSON.stringify(initial, null, 2));
     return initial;
   }
   try {
-    return JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+    return normalizeEventChannels(JSON.parse(fs.readFileSync(DB_FILE, 'utf8')));
   } catch {
-    return { events: {}, signups: {} };
+    return normalizeEventChannels({ events: {}, signups: {}, event_channels: [] });
   }
 }
 
 function saveStore(store) {
+  normalizeEventChannels(store);
   fs.writeFileSync(DB_FILE, JSON.stringify(store, null, 2));
 }
 
@@ -442,6 +456,9 @@ function createEvent(event) {
   const store = loadStore();
   store.events[event.id] = { ...event, message_id: null, thread_id: null, reminded: 0 };
   store.signups[event.id] = {};
+  if (event.channel_id && !store.event_channels.includes(event.channel_id)) {
+    store.event_channels.push(event.channel_id);
+  }
   saveStore(store);
 }
 
@@ -541,18 +558,12 @@ function getEventWithDetails(eventId) {
   return { event, signups };
 }
 
-function hasEventsInChannel(channelId) {
-  const store = loadStore();
-  return Object.values(store.events).some((ev) => ev.channel_id === channelId);
+function getKnownEventChannelIds() {
+  return new Set(loadStore().event_channels);
 }
 
-function getEventChannelIds() {
-  const store = loadStore();
-  return new Set(
-    Object.values(store.events)
-      .map((ev) => ev.channel_id)
-      .filter(Boolean)
-  );
+function isKnownEventChannel(channelId) {
+  return getKnownEventChannelIds().has(channelId);
 }
 
 function promoteNextWaitlist(store, eventId) {
@@ -1410,22 +1421,14 @@ async function refreshCreateEventPromptAtBottom(client, channelId, guild = null)
 
   const prevTask = channelSortQueues.get(channelId) ?? Promise.resolve();
   const nextTask = prevTask.catch(() => {}).then(async () => {
+    if (!isKnownEventChannel(channelId)) return;
+
     const channel =
       guild?.channels?.cache.get(channelId) ??
       (await client.channels.fetch(channelId).catch(() => null));
     if (!channel || !channel.isTextBased()) return;
 
     const trackedPromptId = channelPromptMessages.get(channelId) ?? null;
-
-    if (!hasEventsInChannel(channelId)) {
-      if (trackedPromptId) {
-        const oldPrompt = await channel.messages.fetch(trackedPromptId).catch(() => null);
-        if (oldPrompt) await oldPrompt.delete().catch(() => {});
-        channelPromptMessages.delete(channelId);
-      }
-      await cleanupDuplicateCreatePromptsInChannel(channel, client.user?.id, null);
-      return;
-    }
 
     if (trackedPromptId) {
       const oldPrompt = await channel.messages.fetch(trackedPromptId).catch(() => null);
@@ -1463,14 +1466,9 @@ async function reorderChannelEventsDescending(client, channelId, guild = null, p
     const resolvedGuild = guild ?? channel.guild ?? null;
 
     if (channelEvents.length === 0) {
-      const trackedPromptId = channelPromptMessages.get(channelId) ?? null;
-      if (trackedPromptId) {
-        const oldPrompt = await channel.messages.fetch(trackedPromptId).catch(() => null);
-        if (oldPrompt) await oldPrompt.delete().catch(() => {});
-        channelPromptMessages.delete(channelId);
-      }
+      if (!store.event_channels.includes(channelId)) return;
+      // Keep a single Create Event prompt at the bottom of an empty event channel.
       await cleanupDuplicateCreatePromptsInChannel(channel, client.user?.id, null);
-      return;
     }
 
     for (const ev of channelEvents) {
@@ -1914,7 +1912,7 @@ client.on('error', (err) => {
 client.on(Events.MessageCreate, async (message) => {
   if (!message.guild || !message.channel?.isTextBased()) return;
   if (message.author?.id === client.user?.id) return;
-  if (!hasEventsInChannel(message.channel.id)) return;
+  if (!isKnownEventChannel(message.channel.id)) return;
 
   await refreshCreateEventPromptAtBottom(client, message.channel.id, message.guild);
 });
@@ -1923,7 +1921,16 @@ client.once(Events.ClientReady, async (readyClient) => {
   console.log(`Logged in as ${readyClient.user.tag}`);
   pruneAuditMap();
 
-  const activeChannels = getEventChannelIds();
+  // Persist channels discovered from older stores and EVENTS_CHANNEL_ID.
+  try {
+    const saved = fs.existsSync(DB_FILE) ? JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) : loadStore();
+    const previous = JSON.stringify(saved.event_channels);
+    normalizeEventChannels(saved);
+    if (previous !== JSON.stringify(saved.event_channels)) saveStore(saved);
+  } catch (err) {
+    console.error('Failed to persist event channels:', err?.message ?? err);
+  }
+  const activeChannels = getKnownEventChannelIds();
   for (const chId of activeChannels) {
     await reorderChannelEventsDescending(client, chId);
   }
