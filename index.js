@@ -33,7 +33,7 @@ const DB_FILE = 'events.json';
 const ARCHIVE_FILE = 'archived_events.json';
 const DEFAULT_TIMEZONE = 'Europe/London';
 const AUTO_THREAD_LEAD_MINUTES = 15;
-const BACKED_OUT_WINDOW_SECONDS = 30 * 60;
+const BACKED_OUT_WINDOW_SECONDS = 60 * 60;
 const GUIDES_CHANNEL_ID = '1334819504387260467';
 const GUIDES_CHANNEL_URL = 'https://discord.com/channels/1217794860359221368/1334819504387260467';
 const CREATE_EVENT_BUTTON_ID = 'quick_create_event';
@@ -581,6 +581,10 @@ function promoteNextWaitlist(store, eventId) {
   if (!next) return null;
 
   next.status = 'accepted';
+  // Fresh confirmation: clear any earlier check-in response from a previous stint in Accepted.
+  delete next.checkin_status;
+  delete next.checkin_responded_at;
+  next.promoted_from_waitlist_at = Math.floor(Date.now() / 1000);
   return next.user_id;
 }
 
@@ -635,9 +639,10 @@ function applySignupAction(eventId, action, userId, hasSherpaRole, displayName =
         ok: true,
         message:
           wasAccepted && within30Min
-            ? 'You left **Accepted** within 30 minutes of start and were moved to **Backed-out**.'
+            ? 'You left **Accepted** within 1 hour of start and were moved to **Backed-out**.'
             : 'Removed you from **Accepted**.',
         promotedUserId,
+        vacatedAccepted: wasAccepted,
       };
     }
 
@@ -703,6 +708,7 @@ function applySignupAction(eventId, action, userId, hasSherpaRole, displayName =
         ? 'Moved you to **Fillers** as `(moved)`!'
         : 'Moved you to **Fillers**!',
       promotedUserId,
+      vacatedAccepted: wasAccepted,
     };
   }
 
@@ -763,6 +769,7 @@ function adminAddUserToSlot(eventId, targetUserId, targetSlot, targetHasSherpaRo
         ? `Added <@${targetUserId}> to **Fillers** as \`(moved)\`.`
         : `Added <@${targetUserId}> to **Fillers**.`,
       promotedUserId,
+      vacatedAccepted: wasAccepted,
       ...auditInfo(),
     };
   }
@@ -830,7 +837,13 @@ function adminRemoveUser(eventId, userId) {
   }
 
   saveStore(store);
-  return { ok: true, message: `Removed <@${userId}> from **${oldStatus}**.`, promotedUserId, previousStatus: oldStatus };
+  return {
+    ok: true,
+    message: `Removed <@${userId}> from **${oldStatus}**.`,
+    promotedUserId,
+    previousStatus: oldStatus,
+    vacatedAccepted: oldStatus === 'accepted',
+  };
 }
 
 function getDueEvents(nowUnix) {
@@ -1850,7 +1863,7 @@ function describeSignupAudit(userId, displayName, before, after, sherpa) {
     return `🔁 ${who} re-selected **${auditSlotName(after)}**`;
   }
   if (after === 'backed_out') {
-    return `🚫 ${who} **left Accepted** within 30 minutes of the start → moved to **Backed-out**`;
+    return `🚫 ${who} **left Accepted** within 1 hour of the start → moved to **Backed-out**`;
   }
   if (before === 'backed_out') {
     return `➕ ${who} **rejoined** from **Backed-out** → **${auditSlotName(after)}**${sherpaNote}`;
@@ -1896,6 +1909,311 @@ function describeEventEditAudit(actorId, actorName, before, after) {
   const actor = auditUser(actorId, actorName);
   if (changes.length === 0) return `✏️ ${actor} saved the event details with **no changes**`;
   return [`✏️ ${actor} **edited** the event:`, ...changes].join('\n');
+}
+
+// ============================================================================
+// 1-HOUR CHECK-IN DMs, WAITLIST BACKFILL CONFIRMATION & @raids OPEN-SPOT ALERTS
+// ============================================================================
+const CHECKIN_LEAD_MINUTES = 60;
+const CHECKIN_BUTTON_PREFIX = 'checkin';
+
+function isWithinCheckinWindow(event, nowUnix = Math.floor(Date.now() / 1000)) {
+  if (!event || typeof event.start_unix !== 'number') return false;
+  return event.start_unix > nowUnix && event.start_unix - nowUnix <= CHECKIN_LEAD_MINUTES * 60;
+}
+
+function buildEventMessageLink(event) {
+  if (!event?.guild_id || !event?.channel_id) return null;
+  return event.message_id
+    ? `https://discord.com/channels/${event.guild_id}/${event.channel_id}/${event.message_id}`
+    : `https://discord.com/channels/${event.guild_id}/${event.channel_id}`;
+}
+
+function buildCheckinButtonRow(eventId) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`${CHECKIN_BUTTON_PREFIX}:${eventId}:in`)
+      .setLabel('Opt In')
+      .setEmoji('✅')
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId(`${CHECKIN_BUTTON_PREFIX}:${eventId}:out`)
+      .setLabel('Opt Out')
+      .setEmoji('🚫')
+      .setStyle(ButtonStyle.Danger)
+  );
+}
+
+function buildCheckinDmPayload(event, kind = 'checkin') {
+  const link = buildEventMessageLink(event);
+  const linkLine = link ? `\n🔗 [Open the event](${link})` : '';
+  const intro =
+    kind === 'backfill'
+      ? `🎉 A spot opened up and you've been **moved from the waiting list to the raid team** for **${event.title}**!`
+      : `⏰ **Check-in:** you're signed up for **${event.title}**.`;
+  return {
+    content:
+      `${intro}\n` +
+      `📅 **When:** <t:${event.start_unix}:F> (<t:${event.start_unix}:R>)` +
+      linkLine +
+      `\n\nAre you still able to make it? Please **Opt In** to confirm, or **Opt Out** if you can't attend.`,
+    components: [buildCheckinButtonRow(event.id)],
+  };
+}
+
+// Events that start within the next hour, haven't started, and haven't had check-ins sent.
+function getDueCheckinEvents(nowUnix = Math.floor(Date.now() / 1000)) {
+  const store = loadStore();
+  return Object.values(store.events ?? {}).filter((ev) => !ev.checkin_sent && isWithinCheckinWindow(ev, nowUnix));
+}
+
+function markCheckinSent(eventId) {
+  const store = loadStore();
+  if (!store.events?.[eventId]) return;
+  store.events[eventId].checkin_sent = true;
+  saveStore(store);
+}
+
+async function sendCheckinDmsForEvent(client, eventId) {
+  const data = getEventWithDetails(eventId);
+  if (!data) return { sent: [], skipped: [], failed: [] };
+
+  const { event, signups } = data;
+  const accepted = signups.filter((s) => s.status === 'accepted');
+  const sent = [];
+  const skipped = [];
+  const failed = [];
+
+  for (const signup of accepted) {
+    // Already confirmed via an earlier backfill DM — no need to ask again.
+    if (signup.checkin_status === 'opted_in') {
+      skipped.push(signup.user_id);
+      continue;
+    }
+    try {
+      const user = await client.users.fetch(signup.user_id);
+      await user.send(buildCheckinDmPayload(event, 'checkin'));
+      sent.push(signup.user_id);
+    } catch (err) {
+      failed.push(signup.user_id);
+      console.error(
+        `[checkin] Could not DM ${signup.user_id} for event ${eventId}:`,
+        err?.message ?? err
+      );
+    }
+  }
+
+  const lines = [
+    `⏰ **Automatic:** 1-hour check-in DMs sent to ${sent.length} accepted attendee(s)` +
+      (skipped.length > 0 ? ` (${skipped.length} already opted in earlier)` : '') +
+      '.',
+  ];
+  if (failed.length > 0) {
+    lines.push(
+      `⚠️ Could not DM the check-in to ${failed
+        .map((id) => auditUser(id, loadStore().signups?.[eventId]?.[id]?.display_name ?? null))
+        .join(', ')} (their DMs may be closed).`
+    );
+  }
+  auditLog(client, eventId, lines);
+  return { sent, skipped, failed };
+}
+
+async function processDueCheckins(client, nowUnix = Math.floor(Date.now() / 1000)) {
+  const due = getDueCheckinEvents(nowUnix);
+  for (const ev of due) {
+    // Persist before sending so a restart can never double-send.
+    markCheckinSent(ev.id);
+    try {
+      await sendCheckinDmsForEvent(client, ev.id);
+    } catch (err) {
+      console.error(`[checkin] Check-in failed for event ${ev.id}:`, err?.message ?? err);
+    }
+  }
+  return due.map((ev) => ev.id);
+}
+
+// DM a waitlisted user who was auto-promoted into Accepted, asking them to confirm.
+async function sendBackfillConfirmationDm(client, eventId, userId) {
+  if (!userId) return false;
+  const store = loadStore();
+  const event = store.events?.[eventId];
+  const signup = store.signups?.[eventId]?.[userId];
+  if (!event || !signup || signup.status !== 'accepted') return false;
+
+  const who = auditUser(userId, signup.display_name ?? null);
+  try {
+    const user = await client.users.fetch(userId);
+    await user.send(buildCheckinDmPayload(event, 'backfill'));
+    auditLog(
+      client,
+      eventId,
+      `📩 Sent ${who} a DM (with Opt In / Opt Out buttons) letting them know they were moved from the waiting list to the raid team.`
+    );
+    return true;
+  } catch (err) {
+    console.error(`[checkin] Could not DM backfilled user ${userId} for event ${eventId}:`, err?.message ?? err);
+    auditLog(
+      client,
+      eventId,
+      `⚠️ Could not DM ${who} to confirm their move from the waiting list to the raid team (their DMs may be closed).`
+    );
+    return false;
+  }
+}
+
+async function resolveEventChannelAndGuild(client, event) {
+  const channel = event?.channel_id ? await client.channels.fetch(event.channel_id).catch(() => null) : null;
+  let guild = channel?.guild ?? null;
+  if (!guild && event?.guild_id) {
+    guild = client.guilds?.cache?.get(event.guild_id) ?? (await client.guilds?.fetch?.(event.guild_id).catch(() => null)) ?? null;
+  }
+  return { channel, guild };
+}
+
+async function refreshEventMessage(client, eventId, guild = null) {
+  const data = getEventWithDetails(eventId);
+  if (!data || !data.event.message_id) return;
+  const channel = await client.channels.fetch(data.event.channel_id).catch(() => null);
+  if (!channel?.isTextBased()) return;
+  const payload = buildEventPayload(eventId, false, guild ?? channel.guild ?? null);
+  if (!payload) return;
+  const eventMsg = await channel.messages.fetch(data.event.message_id).catch(() => null);
+  if (eventMsg) await eventMsg.edit(payload).catch(() => {});
+}
+
+// Post "@raids a place has opened up" in the events channel when an Accepted spot
+// is left empty (no one on the waiting list to fill it) within the last hour before start.
+async function postOpenSpotAlert(client, eventId, guild = null) {
+  const data = getEventWithDetails(eventId);
+  if (!data) return false;
+  const { event, signups } = data;
+
+  const resolved = await resolveEventChannelAndGuild(client, event);
+  const channel = resolved.channel;
+  guild = guild ?? resolved.guild;
+  if (!channel?.isTextBased()) return false;
+
+  let role = findTagRole(guild, 'raids');
+  if (!role && guild?.roles?.fetch) {
+    await guild.roles.fetch().catch(() => null);
+    role = findTagRole(guild, 'raids');
+  }
+  const mentionText = role ? `<@&${role.id}>` : '@raids';
+  const link = buildEventMessageLink(event);
+  const acceptedCount = signups.filter((s) => s.status === 'accepted').length;
+  const capNote = event.accepted_cap > 0 ? ` (Accepted is now ${acceptedCount}/${event.accepted_cap})` : '';
+
+  const posted = await channel
+    .send({
+      content:
+        `📣 ${mentionText} — a place has opened up in **${event.title}**, starting <t:${event.start_unix}:R>!${capNote}` +
+        (link ? `\n🔗 [Open the event to sign up](${link})` : ''),
+      allowedMentions: role ? { roles: [role.id] } : { parse: [] },
+    })
+    .catch((err) => {
+      console.error(`[checkin] Could not post open-spot alert for event ${eventId}:`, err?.message ?? err);
+      return null;
+    });
+
+  if (posted) {
+    auditLog(
+      client,
+      eventId,
+      `📣 **Automatic:** posted an @raids alert in <#${event.channel_id}> that a place opened up (no one on the waiting list to fill it).`
+    );
+  }
+  await refreshCreateEventPromptAtBottom(client, event.channel_id, guild);
+  return Boolean(posted);
+}
+
+// Called after an Accepted attendee drops out (leave, fillers, removal, or DM Opt Out).
+// promotedUserId: the waitlisted user auto-promoted into the freed spot, if any.
+async function handleAcceptedDropout(client, eventId, { promotedUserId = null, guild = null } = {}) {
+  if (promotedUserId) {
+    await sendBackfillConfirmationDm(client, eventId, promotedUserId);
+    return { backfillDmTo: promotedUserId, openSpotPosted: false };
+  }
+
+  const event = loadStore().events?.[eventId];
+  if (!event || !isWithinCheckinWindow(event)) return { backfillDmTo: null, openSpotPosted: false };
+
+  // Only alert if Accepted is actually short (e.g. not if the cap was raised meanwhile).
+  if (event.accepted_cap > 0) {
+    const acceptedCount = Object.values(loadStore().signups?.[eventId] ?? {}).filter(
+      (s) => s.status === 'accepted'
+    ).length;
+    if (acceptedCount >= event.accepted_cap) return { backfillDmTo: null, openSpotPosted: false };
+  }
+
+  const openSpotPosted = await postOpenSpotAlert(client, eventId, guild);
+  return { backfillDmTo: null, openSpotPosted };
+}
+
+// DM "Opt In" / "Opt Out" buttons (check-in and backfill confirmations). These clicks
+// arrive from DMs, where interaction.guild is null, so the guild is resolved from the event.
+async function handleCheckinButtonInteraction(interaction, discordClient = client) {
+  const [, eventId, choice] = interaction.customId.split(':');
+  const userId = interaction.user.id;
+  const respond = async (content) => {
+    await interaction.update({ content, components: [] }).catch(async () => {
+      await interaction.reply({ content }).catch(() => {});
+    });
+  };
+
+  const store = loadStore();
+  const event = store.events?.[eventId];
+  if (!event) {
+    await respond('This event no longer exists.');
+    return { ok: false, reason: 'missing_event' };
+  }
+
+  const signup = store.signups?.[eventId]?.[userId] ?? null;
+  if (!signup || signup.status !== 'accepted') {
+    await respond(`You're no longer in **Accepted** for **${event.title}**, so this check-in no longer applies.`);
+    return { ok: false, reason: 'not_accepted' };
+  }
+
+  const who = auditUser(userId, signup.display_name ?? interaction.user.globalName ?? null);
+
+  if (choice === 'in') {
+    signup.checkin_status = 'opted_in';
+    signup.checkin_responded_at = Math.floor(Date.now() / 1000);
+    saveStore(store);
+    auditLog(discordClient, eventId, `✅ ${who} **opted in** via DM check-in for **${escapeMarkdownLinkText(event.title)}**.`);
+    await respond(`✅ Thanks! You're confirmed (**Opted In**) for **${event.title}** — <t:${event.start_unix}:F>.`);
+    return { ok: true, choice: 'in' };
+  }
+
+  if (choice !== 'out') {
+    await respond('Unknown check-in action.');
+    return { ok: false, reason: 'unknown_choice' };
+  }
+
+  // Opt Out: always move to Backed-out.
+  signup.status = 'backed_out';
+  signup.is_sherpa = 0;
+  signup.moved_from_accepted = false;
+  signup.checkin_status = 'opted_out';
+  signup.checkin_responded_at = Math.floor(Date.now() / 1000);
+  const promotedUserId = promoteNextWaitlist(store, eventId);
+  saveStore(store);
+
+  const lines = [`🚫 ${who} **opted out** via DM check-in → moved to **Backed-out**.`];
+  if (promotedUserId) lines.push(describePromotionAudit(promotedUserId, loadStore(), eventId));
+  auditLog(discordClient, eventId, lines);
+
+  const { guild } = await resolveEventChannelAndGuild(discordClient, event);
+  // Acknowledge the DM click promptly (Discord requires a response within 3 seconds).
+  await respond(
+    `🚫 You've opted out of **${event.title}** and were moved to **Backed-out**. Thanks for letting us know!`
+  );
+
+  await refreshEventMessage(discordClient, eventId, guild);
+  await syncEventThread(discordClient, eventId);
+
+  const followUp = await handleAcceptedDropout(discordClient, eventId, { promotedUserId, guild });
+  return { ok: true, choice: 'out', promotedUserId, ...followUp };
 }
 
 // ============================================================================
@@ -1949,10 +2267,22 @@ client.once(Events.ClientReady, async (readyClient) => {
         `⏰ **Automatic:** 15-minute reminder posted${lobbyThreadId ? ` (lobby thread <#${lobbyThreadId}>)` : ''}.`
       );
     }
+
+    try {
+      await processDueCheckins(client, nowUnix);
+    } catch (err) {
+      console.error('[checkin] Check-in scheduler failed:', err?.message ?? err);
+    }
   }, 30_000);
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
+  // Check-in / backfill confirmation buttons (usually clicked in a DM, where interaction.guild is null)
+  if (interaction.isButton() && interaction.customId.startsWith(`${CHECKIN_BUTTON_PREFIX}:`)) {
+    await handleCheckinButtonInteraction(interaction, client);
+    return;
+  }
+
   // /event -> opens details modal
   if (interaction.isChatInputCommand() && interaction.commandName === 'event') {
     await interaction.showModal(buildEventDetailsModal());
@@ -2230,13 +2560,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     await syncEventThread(client, eventId);
 
-    if (res.promotedUserId) {
-      const promotedUser = await client.users.fetch(res.promotedUserId).catch(() => null);
-      if (promotedUser) {
-        await promotedUser
-          .send(`🎉 A spot opened up! You've been **promoted from the waitlist** into **Accepted** for **${data.event.title}**.`)
-          .catch(() => {});
-      }
+    if (res.vacatedAccepted) {
+      await handleAcceptedDropout(client, eventId, { promotedUserId: res.promotedUserId, guild: interaction.guild });
     }
 
     const refreshed = buildAttendeeManagerPayload(eventId, data.event.title, selectedSlot);
@@ -2584,13 +2909,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     await syncEventThread(client, eventId);
 
-    if (res.promotedUserId) {
-      const promotedUser = await client.users.fetch(res.promotedUserId).catch(() => null);
-      if (promotedUser) {
-        await promotedUser
-          .send(`🎉 A spot opened up! You've been **promoted from the waitlist** into **Accepted** for **${data.event.title}**.`)
-          .catch(() => {});
-      }
+    if (res.vacatedAccepted) {
+      await handleAcceptedDropout(client, eventId, { promotedUserId: res.promotedUserId, guild: interaction.guild });
     }
 
     await interaction.reply({ content: res.message, flags: MessageFlags.Ephemeral });
@@ -2658,13 +2978,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
       .catch(() => {});
     await syncEventThread(client, eventId);
 
-    if (result.promotedUserId) {
-      const promotedUser = await client.users.fetch(result.promotedUserId).catch(() => null);
-      if (promotedUser) {
-        await promotedUser
-          .send(`🎉 A spot opened up! You've been **promoted from the waitlist** into **Accepted** for **${data.event.title}**.`)
-          .catch(() => {});
-      }
+    if (result.vacatedAccepted) {
+      await handleAcceptedDropout(client, eventId, {
+        promotedUserId: result.promotedUserId,
+        guild: interaction.guild,
+      });
     }
   }
 });
@@ -2684,4 +3002,11 @@ export {
   getAuditMapFile,
   loadAuditMap,
   buildAuditThreadName,
+  processDueCheckins,
+  getDueCheckinEvents,
+  sendBackfillConfirmationDm,
+  handleAcceptedDropout,
+  handleCheckinButtonInteraction,
+  postOpenSpotAlert,
+  loadStore,
 };
