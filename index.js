@@ -32,8 +32,9 @@ import {
 const DB_FILE = 'events.json';
 const ARCHIVE_FILE = 'archived_events.json';
 const DEFAULT_TIMEZONE = 'Europe/London';
-const AUTO_THREAD_LEAD_MINUTES = 15;
-const BACKED_OUT_WINDOW_SECONDS = 30 * 60;
+const AUTO_THREAD_LEAD_MINUTES = 15; // 15-minute reminder + check-in re-prompt
+const LOBBY_THREAD_LEAD_MINUTES = 60; // lobby thread is created 1 hour before start
+const BACKED_OUT_WINDOW_SECONDS = 60 * 60;
 const GUIDES_CHANNEL_ID = '1334819504387260467';
 const GUIDES_CHANNEL_URL = 'https://discord.com/channels/1217794860359221368/1334819504387260467';
 const CREATE_EVENT_BUTTON_ID = 'quick_create_event';
@@ -581,6 +582,10 @@ function promoteNextWaitlist(store, eventId) {
   if (!next) return null;
 
   next.status = 'accepted';
+  // Fresh confirmation: clear any earlier check-in response from a previous stint in Accepted.
+  delete next.checkin_status;
+  delete next.checkin_responded_at;
+  next.promoted_from_waitlist_at = Math.floor(Date.now() / 1000);
   return next.user_id;
 }
 
@@ -635,9 +640,10 @@ function applySignupAction(eventId, action, userId, hasSherpaRole, displayName =
         ok: true,
         message:
           wasAccepted && within30Min
-            ? 'You left **Accepted** within 30 minutes of start and were moved to **Backed-out**.'
+            ? 'You left **Accepted** within 1 hour of start and were moved to **Backed-out**.'
             : 'Removed you from **Accepted**.',
         promotedUserId,
+        vacatedAccepted: wasAccepted,
       };
     }
 
@@ -703,6 +709,7 @@ function applySignupAction(eventId, action, userId, hasSherpaRole, displayName =
         ? 'Moved you to **Fillers** as `(moved)`!'
         : 'Moved you to **Fillers**!',
       promotedUserId,
+      vacatedAccepted: wasAccepted,
     };
   }
 
@@ -763,6 +770,7 @@ function adminAddUserToSlot(eventId, targetUserId, targetSlot, targetHasSherpaRo
         ? `Added <@${targetUserId}> to **Fillers** as \`(moved)\`.`
         : `Added <@${targetUserId}> to **Fillers**.`,
       promotedUserId,
+      vacatedAccepted: wasAccepted,
       ...auditInfo(),
     };
   }
@@ -830,7 +838,13 @@ function adminRemoveUser(eventId, userId) {
   }
 
   saveStore(store);
-  return { ok: true, message: `Removed <@${userId}> from **${oldStatus}**.`, promotedUserId, previousStatus: oldStatus };
+  return {
+    ok: true,
+    message: `Removed <@${userId}> from **${oldStatus}**.`,
+    promotedUserId,
+    previousStatus: oldStatus,
+    vacatedAccepted: oldStatus === 'accepted',
+  };
 }
 
 function getDueEvents(nowUnix) {
@@ -1166,7 +1180,7 @@ function buildDraftCustomizerPayload(draftId, draft, guild = null) {
       `📚 **New to this activity?** Check out <#${GUIDES_CHANNEL_ID}> ([Open Link](${GUIDES_CHANNEL_URL}))\n` +
       `📣 **Publish Tag:** ${formatTagDisplay(guild, draft.tagOption)}\n` +
       `🌍 **Timezone:** \`${draft.timeZone}\` *("${draft.whenRaw}")*\n` +
-      `🧵 **Auto Lobby:** Thread created 15m before start (pings Accepted + Fillers if below cap)`
+      `🧵 **Auto Lobby:** Thread created 1h before start (15m reminder pings Accepted + Fillers if below cap)`
     )
     .addFields(
       {
@@ -1539,6 +1553,87 @@ async function syncEventThread(client, eventId) {
   }
 }
 
+// Create the event's lobby thread (1 hour before start) if it doesn't exist yet.
+// Reuses an existing thread, including one left on the event message, so it is never double-created.
+async function ensureEventLobbyThread(client, eventId) {
+  const data = getEventWithDetails(eventId);
+  if (!data) return null;
+  const { event, signups } = data;
+  const channel = await client.channels.fetch(event.channel_id).catch(() => null);
+  if (!channel || !channel.isTextBased()) return null;
+
+  let thread = null;
+  let created = false;
+  if (event.thread_id) {
+    thread =
+      channel.threads?.cache?.get(event.thread_id) ??
+      (await client.channels.fetch(event.thread_id).catch(() => null));
+  }
+
+  if ((!thread || !thread.isThread()) && event.message_id && channel.type === ChannelType.GuildText) {
+    const eventMsg = await channel.messages.fetch(event.message_id).catch(() => null);
+    if (eventMsg?.hasThread && eventMsg.thread) {
+      thread = eventMsg.thread;
+      setEventMessageAndThread(event.id, event.message_id, thread.id);
+    } else if (eventMsg) {
+      thread = await eventMsg
+        .startThread({
+          name: `${event.title.slice(0, 80)} — Lobby`,
+          autoArchiveDuration: 1440,
+        })
+        .catch((err) => {
+          console.error(`[lobby] Could not create lobby thread for event ${eventId}:`, err?.message ?? err);
+          return null;
+        });
+      if (thread) {
+        created = true;
+        setEventMessageAndThread(event.id, event.message_id, thread.id);
+      }
+    }
+  }
+
+  if (!thread || !thread.isThread()) return null;
+
+  const acceptedIds = signups.filter((s) => s.status === 'accepted').map((s) => s.user_id);
+  const fillerIds = signups.filter((s) => s.status === 'fillers').map((s) => s.user_id);
+  for (const userId of new Set([event.host_id, ...acceptedIds, ...fillerIds])) {
+    await thread.members.add(userId).catch(() => {});
+  }
+  return { thread, created };
+}
+
+// Events within 1 hour of start (or already started, matching the old reminder behaviour)
+// whose lobby thread has not been set up yet.
+function getDueLobbyThreadEvents(nowUnix = Math.floor(Date.now() / 1000)) {
+  const store = loadStore();
+  return Object.values(store.events ?? {}).filter(
+    (ev) => !ev.lobby_thread_prepared && ev.start_unix - LOBBY_THREAD_LEAD_MINUTES * 60 <= nowUnix
+  );
+}
+
+function markLobbyThreadPrepared(eventId) {
+  const store = loadStore();
+  if (!store.events?.[eventId]) return;
+  store.events[eventId].lobby_thread_prepared = true;
+  saveStore(store);
+}
+
+async function processDueLobbyThreads(client, nowUnix = Math.floor(Date.now() / 1000)) {
+  const due = getDueLobbyThreadEvents(nowUnix);
+  for (const ev of due) {
+    markLobbyThreadPrepared(ev.id);
+    try {
+      const result = await ensureEventLobbyThread(client, ev.id);
+      if (result?.created) {
+        auditLog(client, ev.id, `🧵 **Automatic:** lobby thread <#${result.thread.id}> created 1 hour before start.`);
+      }
+    } catch (err) {
+      console.error(`[lobby] Lobby thread setup failed for event ${ev.id}:`, err?.message ?? err);
+    }
+  }
+  return due.map((ev) => ev.id);
+}
+
 async function createThreadAndNotifyAt15Min(client, eventId) {
   const data = getEventWithDetails(eventId);
   if (!data) return;
@@ -1554,27 +1649,9 @@ async function createThreadAndNotifyAt15Min(client, eventId) {
   const taggedIds = notAtCapacity ? [...acceptedIds, ...fillerIds] : acceptedIds;
   const uniqueTaggedIds = [...new Set(taggedIds)];
 
-  let thread = null;
-  if (event.thread_id) {
-    thread =
-      channel.threads?.cache.get(event.thread_id) ??
-      (await client.channels.fetch(event.thread_id).catch(() => null));
-  }
-
-  if (!thread && event.message_id && channel.type === ChannelType.GuildText) {
-    const eventMsg = await channel.messages.fetch(event.message_id).catch(() => null);
-    if (eventMsg) {
-      thread = await eventMsg
-        .startThread({
-          name: `${event.title.slice(0, 80)} — 15m Lobby`,
-          autoArchiveDuration: 1440,
-        })
-        .catch(() => null);
-      if (thread) {
-        setEventMessageAndThread(event.id, event.message_id, thread.id);
-      }
-    }
-  }
+  // The lobby thread is normally created 1 hour before start; create it here only if missing.
+  const lobby = await ensureEventLobbyThread(client, eventId);
+  const thread = lobby?.thread ?? null;
 
   const memberIdsToAdd = new Set([event.host_id, ...uniqueTaggedIds]);
   if (thread && thread.isThread()) {
@@ -1850,7 +1927,7 @@ function describeSignupAudit(userId, displayName, before, after, sherpa) {
     return `🔁 ${who} re-selected **${auditSlotName(after)}**`;
   }
   if (after === 'backed_out') {
-    return `🚫 ${who} **left Accepted** within 30 minutes of the start → moved to **Backed-out**`;
+    return `🚫 ${who} **left Accepted** within 1 hour of the start → moved to **Backed-out**`;
   }
   if (before === 'backed_out') {
     return `➕ ${who} **rejoined** from **Backed-out** → **${auditSlotName(after)}**${sherpaNote}`;
@@ -1899,6 +1976,448 @@ function describeEventEditAudit(actorId, actorName, before, after) {
 }
 
 // ============================================================================
+// 1-HOUR CHECK-IN DMs, WAITLIST BACKFILL CONFIRMATION & @raids OPEN-SPOT ALERTS
+// ============================================================================
+const CHECKIN_LEAD_MINUTES = 60;
+const CHECKIN_BUTTON_PREFIX = 'checkin';
+
+function isWithinCheckinWindow(event, nowUnix = Math.floor(Date.now() / 1000)) {
+  if (!event || typeof event.start_unix !== 'number') return false;
+  return event.start_unix > nowUnix && event.start_unix - nowUnix <= CHECKIN_LEAD_MINUTES * 60;
+}
+
+function buildEventMessageLink(event) {
+  if (!event?.guild_id || !event?.channel_id) return null;
+  return event.message_id
+    ? `https://discord.com/channels/${event.guild_id}/${event.channel_id}/${event.message_id}`
+    : `https://discord.com/channels/${event.guild_id}/${event.channel_id}`;
+}
+
+// targetUserId is encoded for buttons posted in the shared event thread, so only that user can use them.
+// DM buttons omit it (customId `checkin:<eventId>:<in|out>`), which stays valid for DMs already sent.
+function buildCheckinButtonRow(eventId, targetUserId = null) {
+  const suffix = targetUserId ? `:${targetUserId}` : '';
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`${CHECKIN_BUTTON_PREFIX}:${eventId}:in${suffix}`)
+      .setLabel('Opt In')
+      .setEmoji('✅')
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId(`${CHECKIN_BUTTON_PREFIX}:${eventId}:out${suffix}`)
+      .setLabel('Opt Out')
+      .setEmoji('🚫')
+      .setStyle(ButtonStyle.Danger)
+  );
+}
+
+function buildCheckinText(event, kind = 'checkin') {
+  const link = buildEventMessageLink(event);
+  const linkLine = link ? `\n🔗 [Open the event](${link})` : '';
+  const intro =
+    kind === 'backfill'
+      ? `🎉 A spot opened up and you've been **moved from the waiting list to the raid team** for **${event.title}**!`
+      : kind === 'reprompt'
+      ? `⏰ **Reminder:** you're signed up for **${event.title}**, which starts soon, and you haven't confirmed yet.`
+      : `⏰ **Check-in:** you're signed up for **${event.title}**.`;
+  return (
+    `${intro}\n` +
+      `📅 **When:** <t:${event.start_unix}:F> (<t:${event.start_unix}:R>)` +
+      linkLine +
+    `\n\nAre you still able to make it? Please **Opt In** to confirm, or **Opt Out** if you can't attend.`
+  );
+}
+
+function buildCheckinDmPayload(event, kind = 'checkin') {
+  return {
+    content: buildCheckinText(event, kind),
+    components: [buildCheckinButtonRow(event.id)],
+  };
+}
+
+// Fallback prompt posted in the event's lobby thread when a user's DMs are closed.
+function buildThreadCheckinPayload(event, userId, kind = 'checkin') {
+  return {
+    content: `<@${userId}> — your DMs are closed, so here's your check-in:\n${buildCheckinText(event, kind)}`,
+    components: [buildCheckinButtonRow(event.id, userId)],
+    allowedMentions: { users: [userId] },
+  };
+}
+
+async function getExistingLobbyThread(client, event) {
+  if (!event?.thread_id) return null;
+  const thread = await client.channels.fetch(event.thread_id).catch(() => null);
+  if (!thread || !thread.isThread()) return null;
+  if (thread.archived) await thread.setArchived(false, 'Check-in prompt').catch(() => {});
+  return thread;
+}
+
+// Try DM first; if that fails and the lobby thread exists, @mention the user there with the buttons.
+// Returns 'dm' | 'thread' | 'no_thread' | 'failed'.
+async function deliverCheckinPrompt(client, event, userId, kind = 'checkin') {
+  try {
+    const user = await client.users.fetch(userId);
+    await user.send(buildCheckinDmPayload(event, kind));
+    return 'dm';
+  } catch (err) {
+    console.error(`[checkin] Could not DM ${userId} for event ${event.id}:`, err?.message ?? err);
+  }
+  const thread = await getExistingLobbyThread(client, loadStore().events?.[event.id] ?? event);
+  if (!thread) return 'no_thread';
+  const posted = await thread.send(buildThreadCheckinPayload(event, userId, kind)).catch((err) => {
+    console.error(`[checkin] Could not post thread fallback for ${userId} in event ${event.id}:`, err?.message ?? err);
+    return null;
+  });
+  return posted ? 'thread' : 'failed';
+}
+
+// Events that start within the next hour, haven't started, and haven't had check-ins sent.
+function getDueCheckinEvents(nowUnix = Math.floor(Date.now() / 1000)) {
+  const store = loadStore();
+  return Object.values(store.events ?? {}).filter((ev) => !ev.checkin_sent && isWithinCheckinWindow(ev, nowUnix));
+}
+
+function markCheckinSent(eventId) {
+  const store = loadStore();
+  if (!store.events?.[eventId]) return;
+  store.events[eventId].checkin_sent = true;
+  saveStore(store);
+}
+
+async function sendCheckinDmsForEvent(client, eventId) {
+  const data = getEventWithDetails(eventId);
+  if (!data) return { sent: [], skipped: [], failed: [] };
+
+  const { event, signups } = data;
+  const accepted = signups.filter((s) => s.status === 'accepted');
+  const sent = [];
+  const skipped = [];
+  const failed = [];
+  const fallback = [];
+
+  for (const signup of accepted) {
+    // Already confirmed via an earlier backfill DM — no need to ask again.
+    if (signup.checkin_status === 'opted_in') {
+      skipped.push(signup.user_id);
+      continue;
+    }
+    const outcome = await deliverCheckinPrompt(client, event, signup.user_id, 'checkin');
+    if (outcome === 'dm') sent.push(signup.user_id);
+    else if (outcome === 'thread') fallback.push(signup.user_id);
+    else failed.push(signup.user_id);
+  }
+
+  const nameOf = (id) => auditUser(id, loadStore().signups?.[eventId]?.[id]?.display_name ?? null);
+  const lines = [
+    `⏰ **Automatic:** 1-hour check-in sent by DM to ${sent.length} accepted attendee(s)` +
+      (skipped.length > 0 ? ` (${skipped.length} already opted in earlier)` : '') +
+      '.',
+  ];
+  if (fallback.length > 0) {
+    lines.push(
+      `🧵 DMs closed for ${fallback.map(nameOf).join(', ')} — check-in with Opt In / Opt Out buttons posted in the lobby thread instead.`
+    );
+  }
+  if (failed.length > 0) {
+    lines.push(
+      `⚠️ Could not DM the check-in to ${failed.map(nameOf).join(', ')} (their DMs may be closed) and no lobby thread was available.`
+    );
+  }
+  auditLog(client, eventId, lines);
+  return { sent, skipped, failed, fallback };
+}
+
+async function processDueCheckins(client, nowUnix = Math.floor(Date.now() / 1000)) {
+  const due = getDueCheckinEvents(nowUnix);
+  for (const ev of due) {
+    // Persist before sending so a restart can never double-send.
+    markCheckinSent(ev.id);
+    if (ev.start_unix - nowUnix <= AUTO_THREAD_LEAD_MINUTES * 60) markCheckinRepromptSent(ev.id);
+    try {
+      await sendCheckinDmsForEvent(client, ev.id);
+    } catch (err) {
+      console.error(`[checkin] Check-in failed for event ${ev.id}:`, err?.message ?? err);
+    }
+  }
+  return due.map((ev) => ev.id);
+}
+
+// DM a waitlisted user who was auto-promoted into Accepted, asking them to confirm.
+async function sendBackfillConfirmationDm(client, eventId, userId) {
+  if (!userId) return false;
+  const store = loadStore();
+  const event = store.events?.[eventId];
+  const signup = store.signups?.[eventId]?.[userId];
+  if (!event || !signup || signup.status !== 'accepted') return false;
+
+  const who = auditUser(userId, signup.display_name ?? null);
+  const outcome = await deliverCheckinPrompt(client, event, userId, 'backfill');
+  if (outcome === 'dm') {
+    auditLog(
+      client,
+      eventId,
+      `📩 Sent ${who} a DM (with Opt In / Opt Out buttons) letting them know they were moved from the waiting list to the raid team.`
+    );
+    return true;
+  }
+  if (outcome === 'thread') {
+    auditLog(
+      client,
+      eventId,
+      `🧵 Could not DM ${who} about being moved from the waiting list to the raid team (DMs closed) — @mentioned them in the lobby thread with Opt In / Opt Out buttons instead.`
+    );
+    return true;
+  }
+  auditLog(
+    client,
+    eventId,
+    outcome === 'no_thread'
+      ? `⚠️ Could not DM ${who} about being moved from the waiting list to the raid team (their DMs may be closed). The lobby thread isn't created yet, so they'll be prompted there at the 1-hour check-in if they still haven't confirmed.`
+      : `⚠️ Could not DM ${who} about being moved from the waiting list to the raid team, and posting in the lobby thread failed.`
+  );
+  return false;
+}
+
+function markCheckinRepromptSent(eventId) {
+  const store = loadStore();
+  if (!store.events?.[eventId]) return;
+  store.events[eventId].checkin_reprompt_sent = true;
+  saveStore(store);
+}
+
+// Events starting within the next 15 minutes, not yet started, not yet re-prompted.
+function getDueCheckinRepromptEvents(nowUnix = Math.floor(Date.now() / 1000)) {
+  const store = loadStore();
+  return Object.values(store.events ?? {}).filter(
+    (ev) =>
+      !ev.checkin_reprompt_sent &&
+      typeof ev.start_unix === 'number' &&
+      ev.start_unix > nowUnix &&
+      ev.start_unix - nowUnix <= AUTO_THREAD_LEAD_MINUTES * 60
+  );
+}
+
+async function sendCheckinRepromptsForEvent(client, eventId) {
+  const data = getEventWithDetails(eventId);
+  if (!data) return { sent: [], fallback: [], failed: [], skipped: [] };
+  const { event, signups } = data;
+  const accepted = signups.filter((s) => s.status === 'accepted');
+  const sent = [];
+  const fallback = [];
+  const failed = [];
+  const skipped = [];
+
+  for (const signup of accepted) {
+    if (signup.checkin_status === 'opted_in') {
+      skipped.push(signup.user_id);
+      continue;
+    }
+    const outcome = await deliverCheckinPrompt(client, event, signup.user_id, 'reprompt');
+    if (outcome === 'dm') sent.push(signup.user_id);
+    else if (outcome === 'thread') fallback.push(signup.user_id);
+    else failed.push(signup.user_id);
+  }
+
+  const nameOf = (id) => auditUser(id, loadStore().signups?.[eventId]?.[id]?.display_name ?? null);
+  const lines = [
+    `⏰ **Automatic:** 15-minute check-in re-prompt sent by DM to ${sent.length} accepted attendee(s) who hadn't opted in` +
+      (skipped.length > 0 ? ` (${skipped.length} already opted in)` : '') +
+      '.',
+  ];
+  if (fallback.length > 0) {
+    lines.push(
+      `🧵 DMs closed for ${fallback.map(nameOf).join(', ')} — re-prompt with Opt In / Opt Out buttons posted in the lobby thread instead.`
+    );
+  }
+  if (failed.length > 0) {
+    lines.push(
+      `⚠️ Could not deliver the 15-minute re-prompt to ${failed.map(nameOf).join(', ')} (DMs closed and no lobby thread available).`
+    );
+  }
+  auditLog(client, eventId, lines);
+  return { sent, fallback, failed, skipped };
+}
+
+async function processDueCheckinReprompts(client, nowUnix = Math.floor(Date.now() / 1000)) {
+  const due = getDueCheckinRepromptEvents(nowUnix);
+  for (const ev of due) {
+    // Persist before sending so a restart can never double-send.
+    markCheckinRepromptSent(ev.id);
+    try {
+      await sendCheckinRepromptsForEvent(client, ev.id);
+    } catch (err) {
+      console.error(`[checkin] Re-prompt failed for event ${ev.id}:`, err?.message ?? err);
+    }
+  }
+  return due.map((ev) => ev.id);
+}
+
+async function resolveEventChannelAndGuild(client, event) {
+  const channel = event?.channel_id ? await client.channels.fetch(event.channel_id).catch(() => null) : null;
+  let guild = channel?.guild ?? null;
+  if (!guild && event?.guild_id) {
+    guild = client.guilds?.cache?.get(event.guild_id) ?? (await client.guilds?.fetch?.(event.guild_id).catch(() => null)) ?? null;
+  }
+  return { channel, guild };
+}
+
+async function refreshEventMessage(client, eventId, guild = null) {
+  const data = getEventWithDetails(eventId);
+  if (!data || !data.event.message_id) return;
+  const channel = await client.channels.fetch(data.event.channel_id).catch(() => null);
+  if (!channel?.isTextBased()) return;
+  const payload = buildEventPayload(eventId, false, guild ?? channel.guild ?? null);
+  if (!payload) return;
+  const eventMsg = await channel.messages.fetch(data.event.message_id).catch(() => null);
+  if (eventMsg) await eventMsg.edit(payload).catch(() => {});
+}
+
+// Post "@raids a place has opened up" in the events channel when an Accepted spot
+// is left empty (no one on the waiting list to fill it) within the last hour before start.
+async function postOpenSpotAlert(client, eventId, guild = null) {
+  const data = getEventWithDetails(eventId);
+  if (!data) return false;
+  const { event, signups } = data;
+
+  const resolved = await resolveEventChannelAndGuild(client, event);
+  const channel = resolved.channel;
+  guild = guild ?? resolved.guild;
+  if (!channel?.isTextBased()) return false;
+
+  let role = findTagRole(guild, 'raids');
+  if (!role && guild?.roles?.fetch) {
+    await guild.roles.fetch().catch(() => null);
+    role = findTagRole(guild, 'raids');
+  }
+  const mentionText = role ? `<@&${role.id}>` : '@raids';
+  const link = buildEventMessageLink(event);
+  const acceptedCount = signups.filter((s) => s.status === 'accepted').length;
+  const capNote = event.accepted_cap > 0 ? ` (Accepted is now ${acceptedCount}/${event.accepted_cap})` : '';
+
+  const posted = await channel
+    .send({
+      content:
+        `📣 ${mentionText} — a place has opened up in **${event.title}**, starting <t:${event.start_unix}:R>!${capNote}` +
+        (link ? `\n🔗 [Open the event to sign up](${link})` : ''),
+      allowedMentions: role ? { roles: [role.id] } : { parse: [] },
+    })
+    .catch((err) => {
+      console.error(`[checkin] Could not post open-spot alert for event ${eventId}:`, err?.message ?? err);
+      return null;
+    });
+
+  if (posted) {
+    auditLog(
+      client,
+      eventId,
+      `📣 **Automatic:** posted an @raids alert in <#${event.channel_id}> that a place opened up (no one on the waiting list to fill it).`
+    );
+  }
+  await refreshCreateEventPromptAtBottom(client, event.channel_id, guild);
+  return Boolean(posted);
+}
+
+// Called after an Accepted attendee drops out (leave, fillers, removal, or DM Opt Out).
+// promotedUserId: the waitlisted user auto-promoted into the freed spot, if any.
+async function handleAcceptedDropout(client, eventId, { promotedUserId = null, guild = null } = {}) {
+  if (promotedUserId) {
+    await sendBackfillConfirmationDm(client, eventId, promotedUserId);
+    return { backfillDmTo: promotedUserId, openSpotPosted: false };
+  }
+
+  const event = loadStore().events?.[eventId];
+  if (!event || !isWithinCheckinWindow(event)) return { backfillDmTo: null, openSpotPosted: false };
+
+  // Only alert if Accepted is actually short (e.g. not if the cap was raised meanwhile).
+  if (event.accepted_cap > 0) {
+    const acceptedCount = Object.values(loadStore().signups?.[eventId] ?? {}).filter(
+      (s) => s.status === 'accepted'
+    ).length;
+    if (acceptedCount >= event.accepted_cap) return { backfillDmTo: null, openSpotPosted: false };
+  }
+
+  const openSpotPosted = await postOpenSpotAlert(client, eventId, guild);
+  return { backfillDmTo: null, openSpotPosted };
+}
+
+// DM "Opt In" / "Opt Out" buttons (check-in and backfill confirmations). These clicks
+// arrive from DMs, where interaction.guild is null, so the guild is resolved from the event.
+async function handleCheckinButtonInteraction(interaction, discordClient = client) {
+  const [, eventId, choice, targetUserId] = interaction.customId.split(':');
+  const userId = interaction.user.id;
+
+  // Buttons posted in the shared lobby thread carry the target user; only they may use them.
+  if (targetUserId && targetUserId !== userId) {
+    await interaction
+      .reply({ content: `This check-in is for <@${targetUserId}> only.`, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } })
+      .catch(() => {});
+    return { ok: false, reason: 'not_target' };
+  }
+  const viaThread = Boolean(targetUserId) || Boolean(interaction.guild);
+  const via = viaThread ? 'in the lobby thread' : 'via DM check-in';
+
+  const respond = async (content) => {
+    await interaction.update({ content, components: [] }).catch(async () => {
+      await interaction.reply({ content }).catch(() => {});
+    });
+  };
+
+  const store = loadStore();
+  const event = store.events?.[eventId];
+  if (!event) {
+    await respond('This event no longer exists.');
+    return { ok: false, reason: 'missing_event' };
+  }
+
+  const signup = store.signups?.[eventId]?.[userId] ?? null;
+  if (!signup || signup.status !== 'accepted') {
+    await respond(`You're no longer in **Accepted** for **${event.title}**, so this check-in no longer applies.`);
+    return { ok: false, reason: 'not_accepted' };
+  }
+
+  const who = auditUser(userId, signup.display_name ?? interaction.user.globalName ?? null);
+
+  if (choice === 'in') {
+    signup.checkin_status = 'opted_in';
+    signup.checkin_responded_at = Math.floor(Date.now() / 1000);
+    saveStore(store);
+    auditLog(discordClient, eventId, `✅ ${who} **opted in** ${via} for **${escapeMarkdownLinkText(event.title)}**.`);
+    await respond(`✅ Thanks! You're confirmed (**Opted In**) for **${event.title}** — <t:${event.start_unix}:F>.`);
+    return { ok: true, choice: 'in' };
+  }
+
+  if (choice !== 'out') {
+    await respond('Unknown check-in action.');
+    return { ok: false, reason: 'unknown_choice' };
+  }
+
+  // Opt Out: always move to Backed-out.
+  signup.status = 'backed_out';
+  signup.is_sherpa = 0;
+  signup.moved_from_accepted = false;
+  signup.checkin_status = 'opted_out';
+  signup.checkin_responded_at = Math.floor(Date.now() / 1000);
+  const promotedUserId = promoteNextWaitlist(store, eventId);
+  saveStore(store);
+
+  const lines = [`🚫 ${who} **opted out** ${via} → moved to **Backed-out**.`];
+  if (promotedUserId) lines.push(describePromotionAudit(promotedUserId, loadStore(), eventId));
+  auditLog(discordClient, eventId, lines);
+
+  const { guild } = await resolveEventChannelAndGuild(discordClient, event);
+  // Acknowledge the DM click promptly (Discord requires a response within 3 seconds).
+  await respond(
+    `🚫 You've opted out of **${event.title}** and were moved to **Backed-out**. Thanks for letting us know!`
+  );
+
+  await refreshEventMessage(discordClient, eventId, guild);
+  await syncEventThread(discordClient, eventId);
+
+  const followUp = await handleAcceptedDropout(discordClient, eventId, { promotedUserId, guild });
+  return { ok: true, choice: 'out', promotedUserId, ...followUp };
+}
+
+// ============================================================================
 // 5. DISCORD CLIENT & INTERACTION HANDLERS
 // ============================================================================
 const client = new Client({
@@ -1937,6 +2456,19 @@ client.once(Events.ClientReady, async (readyClient) => {
 
   setInterval(async () => {
     const nowUnix = Math.floor(Date.now() / 1000);
+    // 1 hour before start: create the lobby thread first, then send the 1-hour check-in DMs.
+    try {
+      await processDueLobbyThreads(client, nowUnix);
+    } catch (err) {
+      console.error('[lobby] Lobby thread scheduler failed:', err?.message ?? err);
+    }
+
+    try {
+      await processDueCheckins(client, nowUnix);
+    } catch (err) {
+      console.error('[checkin] Check-in scheduler failed:', err?.message ?? err);
+    }
+
     const dueEvents = getDueEvents(nowUnix);
 
     for (const ev of dueEvents) {
@@ -1949,10 +2481,23 @@ client.once(Events.ClientReady, async (readyClient) => {
         `⏰ **Automatic:** 15-minute reminder posted${lobbyThreadId ? ` (lobby thread <#${lobbyThreadId}>)` : ''}.`
       );
     }
+
+    // 15 minutes before start: re-prompt accepted attendees who haven't opted in.
+    try {
+      await processDueCheckinReprompts(client, nowUnix);
+    } catch (err) {
+      console.error('[checkin] Re-prompt scheduler failed:', err?.message ?? err);
+    }
   }, 30_000);
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
+  // Check-in / backfill confirmation buttons (usually clicked in a DM, where interaction.guild is null)
+  if (interaction.isButton() && interaction.customId.startsWith(`${CHECKIN_BUTTON_PREFIX}:`)) {
+    await handleCheckinButtonInteraction(interaction, client);
+    return;
+  }
+
   // /event -> opens details modal
   if (interaction.isChatInputCommand() && interaction.commandName === 'event') {
     await interaction.showModal(buildEventDetailsModal());
@@ -2230,13 +2775,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     await syncEventThread(client, eventId);
 
-    if (res.promotedUserId) {
-      const promotedUser = await client.users.fetch(res.promotedUserId).catch(() => null);
-      if (promotedUser) {
-        await promotedUser
-          .send(`🎉 A spot opened up! You've been **promoted from the waitlist** into **Accepted** for **${data.event.title}**.`)
-          .catch(() => {});
-      }
+    if (res.vacatedAccepted) {
+      await handleAcceptedDropout(client, eventId, { promotedUserId: res.promotedUserId, guild: interaction.guild });
     }
 
     const refreshed = buildAttendeeManagerPayload(eventId, data.event.title, selectedSlot);
@@ -2584,13 +3124,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     await syncEventThread(client, eventId);
 
-    if (res.promotedUserId) {
-      const promotedUser = await client.users.fetch(res.promotedUserId).catch(() => null);
-      if (promotedUser) {
-        await promotedUser
-          .send(`🎉 A spot opened up! You've been **promoted from the waitlist** into **Accepted** for **${data.event.title}**.`)
-          .catch(() => {});
-      }
+    if (res.vacatedAccepted) {
+      await handleAcceptedDropout(client, eventId, { promotedUserId: res.promotedUserId, guild: interaction.guild });
     }
 
     await interaction.reply({ content: res.message, flags: MessageFlags.Ephemeral });
@@ -2658,13 +3193,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
       .catch(() => {});
     await syncEventThread(client, eventId);
 
-    if (result.promotedUserId) {
-      const promotedUser = await client.users.fetch(result.promotedUserId).catch(() => null);
-      if (promotedUser) {
-        await promotedUser
-          .send(`🎉 A spot opened up! You've been **promoted from the waitlist** into **Accepted** for **${data.event.title}**.`)
-          .catch(() => {});
-      }
+    if (result.vacatedAccepted) {
+      await handleAcceptedDropout(client, eventId, {
+        promotedUserId: result.promotedUserId,
+        guild: interaction.guild,
+      });
     }
   }
 });
@@ -2684,4 +3217,14 @@ export {
   getAuditMapFile,
   loadAuditMap,
   buildAuditThreadName,
+  processDueCheckins,
+  getDueCheckinEvents,
+  sendBackfillConfirmationDm,
+  handleAcceptedDropout,
+  handleCheckinButtonInteraction,
+  postOpenSpotAlert,
+  loadStore,
+  processDueLobbyThreads,
+  ensureEventLobbyThread,
+  processDueCheckinReprompts,
 };
