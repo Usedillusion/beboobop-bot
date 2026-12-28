@@ -2272,16 +2272,74 @@ async function refreshEventMessage(client, eventId, guild = null) {
   if (eventMsg) await eventMsg.edit(payload).catch(() => {});
 }
 
-// Post "@raids a place has opened up" in the events channel when an Accepted spot
-// is left empty (no one on the waiting list to fill it) within the last hour before start.
+// Post "@raids a place has opened up" when an Accepted spot is left empty
+// (no one on the waiting list to fill it) within the last hour before start.
+// Open-spot alerts are posted in the "🤝│lfg" channel. Override with LFG_CHANNEL_ID;
+// if the channel can't be found, the alert falls back to the events channel.
+const LFG_CHANNEL_NAME = 'lfg';
+
+function getLfgChannelIdOverride() {
+  return (process.env.LFG_CHANNEL_ID ?? '').trim() || null;
+}
+
+// Channel names look like "🤝│lfg"; compare the part after the separator, case-insensitively.
+function isLfgChannelName(name) {
+  const n = String(name ?? '').toLowerCase().trim();
+  if (n === LFG_CHANNEL_NAME) return true;
+  const tail = n.split(/[│|｜]/).pop().trim();
+  return tail === LFG_CHANNEL_NAME;
+}
+
+async function findLfgChannel(client, guild) {
+  const overrideId = getLfgChannelIdOverride();
+  if (overrideId) {
+    const ch = await client.channels.fetch(overrideId).catch(() => null);
+    if (ch?.isTextBased?.()) return ch;
+    console.error(`[lfg] LFG_CHANNEL_ID ${overrideId} could not be fetched as a text channel; trying channel name.`);
+  }
+  if (!guild?.channels) return null;
+  const pick = (collection) =>
+    collection?.find?.(
+      (c) => isLfgChannelName(c?.name) && (c.type === ChannelType.GuildText || c.type === ChannelType.GuildAnnouncement)
+    ) ?? null;
+  let found = pick(guild.channels.cache);
+  if (!found && guild.channels.fetch) {
+    const fetched = await guild.channels.fetch().catch(() => null);
+    found = pick(fetched) ?? pick(guild.channels.cache);
+  }
+  return found;
+}
+
+function setOpenSpotAlertState(eventId, channelId, messageId) {
+  const store = loadStore();
+  const ev = store.events?.[eventId];
+  if (!ev) return;
+  ev.open_spot_alert_active = true;
+  ev.open_spot_alert_channel_id = channelId;
+  ev.open_spot_alert_message_id = messageId ?? null;
+  saveStore(store);
+}
+
+function clearOpenSpotAlertState(eventId) {
+  const store = loadStore();
+  const ev = store.events?.[eventId];
+  if (!ev) return;
+  ev.open_spot_alert_active = false;
+  saveStore(store);
+}
+
 async function postOpenSpotAlert(client, eventId, guild = null) {
   const data = getEventWithDetails(eventId);
   if (!data) return false;
   const { event, signups } = data;
 
   const resolved = await resolveEventChannelAndGuild(client, event);
-  const channel = resolved.channel;
+  const eventsChannel = resolved.channel;
   guild = guild ?? resolved.guild;
+
+  const lfgChannel = await findLfgChannel(client, guild);
+  const useFallback = !lfgChannel;
+  const channel = lfgChannel ?? eventsChannel;
   if (!channel?.isTextBased()) return false;
 
   let role = findTagRole(guild, 'raids');
@@ -2307,14 +2365,84 @@ async function postOpenSpotAlert(client, eventId, guild = null) {
     });
 
   if (posted) {
+    // Remember the alert so a "now full" follow-up can be posted when the event fills again.
+    setOpenSpotAlertState(eventId, channel.id, posted.id);
+    const lines = [
+      `📣 **Automatic:** posted an @raids alert in <#${channel.id}> that a place opened up (no one on the waiting list to fill it).`,
+    ];
+    if (useFallback) {
+      lines.push(`⚠️ The 🤝│lfg channel could not be found, so the open-spot alert was posted in the events channel <#${event.channel_id}> instead.`);
+    }
+    auditLog(client, eventId, lines);
+  }
+  // Only re-pin the Create Event button if the alert landed in the events channel.
+  if (useFallback && channel.id === event.channel_id) {
+    await refreshCreateEventPromptAtBottom(client, event.channel_id, guild);
+  }
+  return Boolean(posted);
+}
+
+const openSpotRefillInProgress = new Set();
+
+// If an open-spot alert is active and Accepted is back at capacity, post "now full" in the
+// same channel as the alert (as a reply to it when possible), without pinging @raids.
+async function maybePostOpenSpotFilledFollowUp(client, eventId, guild = null) {
+  const store = loadStore();
+  const event = store.events?.[eventId];
+  if (!event?.open_spot_alert_active) return false;
+  if (!(event.accepted_cap > 0)) return false;
+  const acceptedCount = Object.values(store.signups?.[eventId] ?? {}).filter((s) => s.status === 'accepted').length;
+  if (acceptedCount < event.accepted_cap) return false;
+  if (openSpotRefillInProgress.has(eventId)) return false;
+  openSpotRefillInProgress.add(eventId);
+
+  try {
+    const channelId = event.open_spot_alert_channel_id ?? event.channel_id;
+    const channel = await client.channels.fetch(channelId).catch(() => null);
+    if (!channel?.isTextBased()) {
+      auditLog(client, eventId, `⚠️ **${escapeMarkdownLinkText(event.title)}** is full again, but the channel <#${channelId}> of the open-spot alert could not be reached.`);
+      return false;
+    }
+
+    const link = buildEventMessageLink(event);
+    const payload = {
+      content:
+        `✅ **${event.title}** is now full again (${acceptedCount}/${event.accepted_cap} Accepted).` +
+        (link ? `\n🔗 [Open the event](${link})` : ''),
+      allowedMentions: { parse: [] },
+    };
+
+    let posted = null;
+    let replied = false;
+    if (event.open_spot_alert_message_id) {
+      const original = await channel.messages.fetch(event.open_spot_alert_message_id).catch(() => null);
+      if (original?.reply) {
+        posted = await original.reply({ ...payload, allowedMentions: { parse: [], repliedUser: false } }).catch(() => null);
+        replied = Boolean(posted);
+      }
+    }
+    if (!posted) {
+      posted = await channel.send(payload).catch((err) => {
+        console.error(`[lfg] Could not post "now full" follow-up for event ${eventId}:`, err?.message ?? err);
+        return null;
+      });
+    }
+    if (!posted) return false;
+
+    // Clear so the follow-up is not posted twice; a later open-spot alert re-arms it.
+    clearOpenSpotAlertState(eventId);
     auditLog(
       client,
       eventId,
-      `📣 **Automatic:** posted an @raids alert in <#${event.channel_id}> that a place opened up (no one on the waiting list to fill it).`
+      `✅ **Automatic:** posted in <#${channel.id}> that **${escapeMarkdownLinkText(event.title)}** is now full again${replied ? ' (reply to the open-spot alert)' : ''}.`
     );
+    if (channel.id === event.channel_id) {
+      await refreshCreateEventPromptAtBottom(client, event.channel_id, guild ?? channel.guild ?? null);
+    }
+    return true;
+  } finally {
+    openSpotRefillInProgress.delete(eventId);
   }
-  await refreshCreateEventPromptAtBottom(client, event.channel_id, guild);
-  return Boolean(posted);
 }
 
 // Called after an Accepted attendee drops out (leave, fillers, removal, or DM Opt Out).
@@ -2777,6 +2905,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     if (res.vacatedAccepted) {
       await handleAcceptedDropout(client, eventId, { promotedUserId: res.promotedUserId, guild: interaction.guild });
+    } else if (res.ok && !res.unchanged) {
+      await maybePostOpenSpotFilledFollowUp(client, eventId, interaction.guild);
     }
 
     const refreshed = buildAttendeeManagerPayload(eventId, data.event.title, selectedSlot);
@@ -3126,6 +3256,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     if (res.vacatedAccepted) {
       await handleAcceptedDropout(client, eventId, { promotedUserId: res.promotedUserId, guild: interaction.guild });
+    } else if (res.ok && !res.unchanged) {
+      await maybePostOpenSpotFilledFollowUp(client, eventId, interaction.guild);
     }
 
     await interaction.reply({ content: res.message, flags: MessageFlags.Ephemeral });
@@ -3198,6 +3330,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
         promotedUserId: result.promotedUserId,
         guild: interaction.guild,
       });
+    } else {
+      await maybePostOpenSpotFilledFollowUp(client, eventId, interaction.guild);
     }
   }
 });
@@ -3227,4 +3361,6 @@ export {
   processDueLobbyThreads,
   ensureEventLobbyThread,
   processDueCheckinReprompts,
+  maybePostOpenSpotFilledFollowUp,
+  findLfgChannel,
 };
