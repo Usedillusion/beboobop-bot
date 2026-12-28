@@ -2342,12 +2342,23 @@ async function postOpenSpotAlert(client, eventId, guild = null) {
   const channel = lfgChannel ?? eventsChannel;
   if (!channel?.isTextBased()) return false;
 
-  let role = findTagRole(guild, 'raids');
-  if (!role && guild?.roles?.fetch) {
-    await guild.roles.fetch().catch(() => null);
-    role = findTagRole(guild, 'raids');
+  // Ping the tag chosen when the event was created (@raids / @dungeons / No Tag).
+  // Legacy events saved before tag_option existed fall back to @raids (the previous behaviour).
+  const tagKey =
+    event.tag_option === undefined || event.tag_option === null
+      ? 'raids'
+      : event.tag_option === 'raids' || event.tag_option === 'dungeons'
+      ? event.tag_option
+      : null;
+  let role = null;
+  if (tagKey) {
+    role = findTagRole(guild, tagKey);
+    if (!role && guild?.roles?.fetch) {
+      await guild.roles.fetch().catch(() => null);
+      role = findTagRole(guild, tagKey);
+    }
   }
-  const mentionText = role ? `<@&${role.id}>` : '@raids';
+  const mentionText = tagKey ? (role ? `<@&${role.id}>` : `@${tagKey}`) : null;
   const link = buildEventMessageLink(event);
   const acceptedCount = signups.filter((s) => s.status === 'accepted').length;
   const capNote = event.accepted_cap > 0 ? ` (Accepted is now ${acceptedCount}/${event.accepted_cap})` : '';
@@ -2355,7 +2366,9 @@ async function postOpenSpotAlert(client, eventId, guild = null) {
   const posted = await channel
     .send({
       content:
-        `📣 ${mentionText} — a place has opened up in **${event.title}**, starting <t:${event.start_unix}:R>!${capNote}` +
+        (mentionText
+          ? `📣 ${mentionText} — a place has opened up in **${event.title}**, starting <t:${event.start_unix}:R>!${capNote}`
+          : `📣 A place has opened up in **${event.title}**, starting <t:${event.start_unix}:R>!${capNote}`) +
         (link ? `\n🔗 [Open the event to sign up](${link})` : ''),
       allowedMentions: role ? { roles: [role.id] } : { parse: [] },
     })
@@ -2368,7 +2381,7 @@ async function postOpenSpotAlert(client, eventId, guild = null) {
     // Remember the alert so a "now full" follow-up can be posted when the event fills again.
     setOpenSpotAlertState(eventId, channel.id, posted.id);
     const lines = [
-      `📣 **Automatic:** posted an @raids alert in <#${channel.id}> that a place opened up (no one on the waiting list to fill it).`,
+      `📣 **Automatic:** posted ${tagKey ? `an @${tagKey}` : 'a (no-ping)'} alert in <#${channel.id}> that a place opened up (no one on the waiting list to fill it).`,
     ];
     if (useFallback) {
       lines.push(`⚠️ The 🤝│lfg channel could not be found, so the open-spot alert was posted in the events channel <#${event.channel_id}> instead.`);
