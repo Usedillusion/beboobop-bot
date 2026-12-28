@@ -2272,49 +2272,271 @@ async function refreshEventMessage(client, eventId, guild = null) {
   if (eventMsg) await eventMsg.edit(payload).catch(() => {});
 }
 
-// Post "@raids a place has opened up" in the events channel when an Accepted spot
-// is left empty (no one on the waiting list to fill it) within the last hour before start.
-async function postOpenSpotAlert(client, eventId, guild = null) {
+// Post "@raids a place has opened up" when an Accepted spot is left empty
+// (no one on the waiting list to fill it) within the last hour before start.
+// Open-spot alerts are posted in the "🤝│lfg" channel. Override with LFG_CHANNEL_ID;
+// if the channel can't be found, the alert falls back to the events channel.
+const LFG_CHANNEL_NAME = 'lfg';
+
+function getLfgChannelIdOverride() {
+  return (process.env.LFG_CHANNEL_ID ?? '').trim() || null;
+}
+
+// Channel names look like "🤝│lfg"; compare the part after the separator, case-insensitively.
+function isLfgChannelName(name) {
+  const n = String(name ?? '').toLowerCase().trim();
+  if (n === LFG_CHANNEL_NAME) return true;
+  const tail = n.split(/[│|｜]/).pop().trim();
+  return tail === LFG_CHANNEL_NAME;
+}
+
+async function findLfgChannel(client, guild) {
+  const overrideId = getLfgChannelIdOverride();
+  if (overrideId) {
+    const ch = await client.channels.fetch(overrideId).catch(() => null);
+    if (ch?.isTextBased?.()) return ch;
+    console.error(`[lfg] LFG_CHANNEL_ID ${overrideId} could not be fetched as a text channel; trying channel name.`);
+  }
+  if (!guild?.channels) return null;
+  const pick = (collection) =>
+    collection?.find?.(
+      (c) => isLfgChannelName(c?.name) && (c.type === ChannelType.GuildText || c.type === ChannelType.GuildAnnouncement)
+    ) ?? null;
+  let found = pick(guild.channels.cache);
+  if (!found && guild.channels.fetch) {
+    const fetched = await guild.channels.fetch().catch(() => null);
+    found = pick(fetched) ?? pick(guild.channels.cache);
+  }
+  return found;
+}
+
+function setOpenSpotAlertState(eventId, channelId, messageId) {
+  const store = loadStore();
+  const ev = store.events?.[eventId];
+  if (!ev) return;
+  ev.open_spot_alert_active = true;
+  ev.open_spot_alert_channel_id = channelId;
+  ev.open_spot_alert_message_id = messageId ?? null;
+  saveStore(store);
+}
+
+function pluralSpots(n) {
+  return `${n} open spot${n === 1 ? '' : 's'}`;
+}
+
+// Resolve the tag chosen at event creation into mention text + allowedMentions.
+async function resolveEventTagMention(guild, event) {
+  // Legacy events saved before tag_option existed fall back to @raids (the previous behaviour).
+  const tagKey =
+    event.tag_option === undefined || event.tag_option === null
+      ? 'raids'
+      : event.tag_option === 'raids' || event.tag_option === 'dungeons'
+      ? event.tag_option
+      : null;
+  let role = null;
+  if (tagKey) {
+    role = findTagRole(guild, tagKey);
+    if (!role && guild?.roles?.fetch) {
+      await guild.roles.fetch().catch(() => null);
+      role = findTagRole(guild, tagKey);
+    }
+  }
+  return {
+    tagKey,
+    mentionText: tagKey ? (role ? `<@&${role.id}>` : `@${tagKey}`) : null,
+    allowedMentions: role ? { roles: [role.id] } : { parse: [] },
+  };
+}
+
+function buildLfgOpenContent(event, acceptedCount, mentionText, { hourly = false } = {}) {
+  const cap = event.accepted_cap;
+  const open = Math.max(0, cap - acceptedCount);
+  const link = buildEventMessageLink(event);
+  const ping = mentionText ? `${mentionText} ` : '';
+  let body;
+  if (hourly) {
+    body =
+      `📣 ${ping}**${event.title}** starts at <t:${event.start_unix}:t> (<t:${event.start_unix}:f>), ` +
+      `there ${open === 1 ? 'is' : 'are'} ${pluralSpots(open)} — Need ${open} to fill!`;
+  } else {
+    body =
+      `📣 ${ping}**${event.title}** — Need ${open} to fill (${acceptedCount}/${cap} Accepted). ` +
+      `Starts <t:${event.start_unix}:t> (<t:${event.start_unix}:f>).`;
+  }
+  return body + (link ? `\n🔗 [Open the event to sign up](${link})` : '');
+}
+
+function buildLfgFullContent(event, acceptedCount) {
+  const link = buildEventMessageLink(event);
+  return (
+    `✅ **${event.title}** is now full (${acceptedCount}/${event.accepted_cap} Accepted).` +
+    (link ? `\n🔗 [Open the event](${link})` : '')
+  );
+}
+
+// Find the single tracked LFG message for this event. Returns { channel, message } or null if none/gone.
+async function fetchTrackedLfgMessage(client, event) {
+  if (!event.open_spot_alert_channel_id || !event.open_spot_alert_message_id) return null;
+  const channel = await client.channels.fetch(event.open_spot_alert_channel_id).catch(() => null);
+  if (!channel?.isTextBased()) return null;
+  const message = await channel.messages.fetch(event.open_spot_alert_message_id).catch(() => null);
+  if (!message || typeof message.edit !== 'function') return null;
+  return { channel, message };
+}
+
+const lfgSyncQueues = new Map();
+
+// Keep ONE LFG message per event, edited in place.
+// mode:
+//   'dropout' — a spot opened (caller already checked the 1-hour window, no waitlist, under capacity): create or edit to "Need X to fill".
+//   'hourly'  — 1-hour mark: create (or edit) if under capacity.
+//   'sync'    — any other signup change: only edit an existing tracked message.
+async function syncLfgPost(client, eventId, { mode = 'sync', guild = null } = {}) {
+  const prev = lfgSyncQueues.get(eventId) ?? Promise.resolve();
+  const task = prev.catch(() => {}).then(() => syncLfgPostNow(client, eventId, { mode, guild }));
+  lfgSyncQueues.set(eventId, task);
+  task.finally(() => {
+    if (lfgSyncQueues.get(eventId) === task) lfgSyncQueues.delete(eventId);
+  });
+  return task;
+}
+
+async function syncLfgPostNow(client, eventId, { mode, guild }) {
   const data = getEventWithDetails(eventId);
   if (!data) return false;
   const { event, signups } = data;
+  if (!(event.accepted_cap > 0)) return false;
+
+  const acceptedCount = signups.filter((s) => s.status === 'accepted').length;
+  const isFull = acceptedCount >= event.accepted_cap;
+  const hasTracked = Boolean(event.open_spot_alert_channel_id && event.open_spot_alert_message_id);
+  const canCreate = mode === 'dropout' || mode === 'hourly';
+
+  if (!hasTracked && !canCreate) return false;
+  if (!hasTracked && isFull) return false;
+  if (!hasTracked && mode === 'dropout' && !isWithinCheckinWindow(event)) return false;
+  if (!hasTracked && mode === 'hourly' && !(event.start_unix > Math.floor(Date.now() / 1000))) return false;
 
   const resolved = await resolveEventChannelAndGuild(client, event);
-  const channel = resolved.channel;
   guild = guild ?? resolved.guild;
-  if (!channel?.isTextBased()) return false;
 
-  let role = findTagRole(guild, 'raids');
-  if (!role && guild?.roles?.fetch) {
-    await guild.roles.fetch().catch(() => null);
-    role = findTagRole(guild, 'raids');
-  }
-  const mentionText = role ? `<@&${role.id}>` : '@raids';
-  const link = buildEventMessageLink(event);
-  const acceptedCount = signups.filter((s) => s.status === 'accepted').length;
-  const capNote = event.accepted_cap > 0 ? ` (Accepted is now ${acceptedCount}/${event.accepted_cap})` : '';
+  const tracked = hasTracked ? await fetchTrackedLfgMessage(client, event) : null;
 
-  const posted = await channel
-    .send({
-      content:
-        `📣 ${mentionText} — a place has opened up in **${event.title}**, starting <t:${event.start_unix}:R>!${capNote}` +
-        (link ? `\n🔗 [Open the event to sign up](${link})` : ''),
-      allowedMentions: role ? { roles: [role.id] } : { parse: [] },
-    })
-    .catch((err) => {
-      console.error(`[checkin] Could not post open-spot alert for event ${eventId}:`, err?.message ?? err);
+  if (tracked) {
+    const payload = isFull
+      ? { content: buildLfgFullContent(event, acceptedCount), allowedMentions: { parse: [] } }
+      : {
+          content: buildLfgOpenContent(event, acceptedCount, (await resolveEventTagMention(guild, event)).mentionText),
+          allowedMentions: { parse: [] }, // edits never re-ping
+        };
+    const edited = await tracked.message.edit(payload).catch((err) => {
+      console.error(`[lfg] Could not edit LFG post for event ${eventId}:`, err?.message ?? err);
       return null;
     });
-
-  if (posted) {
-    auditLog(
-      client,
-      eventId,
-      `📣 **Automatic:** posted an @raids alert in <#${event.channel_id}> that a place opened up (no one on the waiting list to fill it).`
-    );
+    if (edited) {
+      auditLog(
+        client,
+        eventId,
+        isFull
+          ? `✅ **Automatic:** updated the LFG post in <#${tracked.channel.id}> — **${escapeMarkdownLinkText(event.title)}** is now full (${acceptedCount}/${event.accepted_cap} Accepted).`
+          : `📣 **Automatic:** updated the LFG post in <#${tracked.channel.id}> — Need ${event.accepted_cap - acceptedCount} to fill (${acceptedCount}/${event.accepted_cap} Accepted).`
+      );
+      return true;
+    }
+    // Edit failed but the message still exists: don't create a duplicate.
+    const stillThere = await tracked.channel.messages.fetch(event.open_spot_alert_message_id).catch(() => null);
+    if (stillThere) return false;
   }
-  await refreshCreateEventPromptAtBottom(client, event.channel_id, guild);
-  return Boolean(posted);
+
+  // No tracked message, or the tracked one was deleted.
+  // Only create a new post when a spot is being advertised (dropout / hourly) or when recovering a deleted
+  // post while the event is still short. A deleted post for a full event is simply forgotten.
+  if (isFull) {
+    if (hasTracked) {
+      const store = loadStore();
+      if (store.events?.[eventId]) {
+        store.events[eventId].open_spot_alert_active = false;
+        saveStore(store);
+      }
+    }
+    return false;
+  }
+  if (!canCreate && !hasTracked) return false;
+  if (!isWithinCheckinWindow(event) && mode !== 'hourly') return false;
+
+  const lfgChannel = await findLfgChannel(client, guild);
+  const useFallback = !lfgChannel;
+  const channel = lfgChannel ?? resolved.channel;
+  if (!channel?.isTextBased()) return false;
+
+  const tag = await resolveEventTagMention(guild, event);
+  const posted = await channel
+    .send({
+      content: buildLfgOpenContent(event, acceptedCount, tag.mentionText, { hourly: mode === 'hourly' }),
+      allowedMentions: tag.allowedMentions,
+    })
+    .catch((err) => {
+      console.error(`[lfg] Could not post LFG message for event ${eventId}:`, err?.message ?? err);
+      return null;
+    });
+  if (!posted) return false;
+
+  setOpenSpotAlertState(eventId, channel.id, posted.id);
+  const open = event.accepted_cap - acceptedCount;
+  const lines = [
+    `📣 **Automatic:** ${hasTracked ? 'the previous LFG post was missing, so posted a new one' : 'posted an LFG message'} in <#${channel.id}>` +
+      ` (${tag.tagKey ? `@${tag.tagKey} ping` : 'no ping'}) — Need ${open} to fill (${acceptedCount}/${event.accepted_cap} Accepted)` +
+      (mode === 'hourly' ? ', 1 hour before start.' : '.'),
+  ];
+  if (useFallback) {
+    lines.push(`⚠️ The 🤝│lfg channel could not be found, so the LFG post was placed in the events channel <#${event.channel_id}> instead.`);
+  }
+  auditLog(client, eventId, lines);
+  if (useFallback && channel.id === event.channel_id) {
+    await refreshCreateEventPromptAtBottom(client, event.channel_id, guild);
+  }
+  return true;
+}
+
+// Backwards-compatible wrappers for earlier call sites/tests.
+async function postOpenSpotAlert(client, eventId, guild = null) {
+  return syncLfgPost(client, eventId, { mode: 'dropout', guild });
+}
+
+async function maybePostOpenSpotFilledFollowUp(client, eventId, guild = null) {
+  return syncLfgPost(client, eventId, { mode: 'sync', guild });
+}
+
+function markLfgHourChecked(eventId) {
+  const store = loadStore();
+  if (!store.events?.[eventId]) return;
+  store.events[eventId].lfg_hour_checked = true;
+  saveStore(store);
+}
+
+// At the 1-hour mark, advertise events with a capacity that aren't full yet.
+async function processDueLfgHourPosts(client, nowUnix = Math.floor(Date.now() / 1000)) {
+  const due = Object.values(loadStore().events ?? {}).filter(
+    (ev) =>
+      !ev.lfg_hour_checked &&
+      typeof ev.start_unix === 'number' &&
+      ev.start_unix > nowUnix &&
+      ev.start_unix - nowUnix <= CHECKIN_LEAD_MINUTES * 60
+  );
+  for (const ev of due) {
+    // Persist before posting so restarts never double-post.
+    markLfgHourChecked(ev.id);
+    try {
+      const data = getEventWithDetails(ev.id);
+      if (!data || !(data.event.accepted_cap > 0)) continue;
+      const acceptedCount = data.signups.filter((s) => s.status === 'accepted').length;
+      if (acceptedCount >= data.event.accepted_cap) continue;
+      await syncLfgPost(client, ev.id, { mode: 'hourly' });
+    } catch (err) {
+      console.error(`[lfg] 1-hour LFG post failed for event ${ev.id}:`, err?.message ?? err);
+    }
+  }
+  return due.map((ev) => ev.id);
 }
 
 // Called after an Accepted attendee drops out (leave, fillers, removal, or DM Opt Out).
@@ -2322,21 +2544,29 @@ async function postOpenSpotAlert(client, eventId, guild = null) {
 async function handleAcceptedDropout(client, eventId, { promotedUserId = null, guild = null } = {}) {
   if (promotedUserId) {
     await sendBackfillConfirmationDm(client, eventId, promotedUserId);
+    // Accepted count is unchanged by a backfill, but keep an existing LFG post in sync.
+    await syncLfgPost(client, eventId, { mode: 'sync', guild });
     return { backfillDmTo: promotedUserId, openSpotPosted: false };
   }
 
   const event = loadStore().events?.[eventId];
-  if (!event || !isWithinCheckinWindow(event)) return { backfillDmTo: null, openSpotPosted: false };
+  if (!event || !isWithinCheckinWindow(event)) {
+    if (event) await syncLfgPost(client, eventId, { mode: 'sync', guild });
+    return { backfillDmTo: null, openSpotPosted: false };
+  }
 
   // Only alert if Accepted is actually short (e.g. not if the cap was raised meanwhile).
   if (event.accepted_cap > 0) {
     const acceptedCount = Object.values(loadStore().signups?.[eventId] ?? {}).filter(
       (s) => s.status === 'accepted'
     ).length;
-    if (acceptedCount >= event.accepted_cap) return { backfillDmTo: null, openSpotPosted: false };
+    if (acceptedCount >= event.accepted_cap) {
+      await syncLfgPost(client, eventId, { mode: 'sync', guild });
+      return { backfillDmTo: null, openSpotPosted: false };
+    }
   }
 
-  const openSpotPosted = await postOpenSpotAlert(client, eventId, guild);
+  const openSpotPosted = await syncLfgPost(client, eventId, { mode: 'dropout', guild });
   return { backfillDmTo: null, openSpotPosted };
 }
 
@@ -2461,6 +2691,12 @@ client.once(Events.ClientReady, async (readyClient) => {
       await processDueLobbyThreads(client, nowUnix);
     } catch (err) {
       console.error('[lobby] Lobby thread scheduler failed:', err?.message ?? err);
+    }
+
+    try {
+      await processDueLfgHourPosts(client, nowUnix);
+    } catch (err) {
+      console.error('[lfg] 1-hour LFG scheduler failed:', err?.message ?? err);
     }
 
     try {
@@ -2777,6 +3013,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     if (res.vacatedAccepted) {
       await handleAcceptedDropout(client, eventId, { promotedUserId: res.promotedUserId, guild: interaction.guild });
+    } else if (res.ok && !res.unchanged) {
+      await maybePostOpenSpotFilledFollowUp(client, eventId, interaction.guild);
     }
 
     const refreshed = buildAttendeeManagerPayload(eventId, data.event.title, selectedSlot);
@@ -3126,6 +3364,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     if (res.vacatedAccepted) {
       await handleAcceptedDropout(client, eventId, { promotedUserId: res.promotedUserId, guild: interaction.guild });
+    } else if (res.ok && !res.unchanged) {
+      await maybePostOpenSpotFilledFollowUp(client, eventId, interaction.guild);
     }
 
     await interaction.reply({ content: res.message, flags: MessageFlags.Ephemeral });
@@ -3198,6 +3438,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
         promotedUserId: result.promotedUserId,
         guild: interaction.guild,
       });
+    } else {
+      await maybePostOpenSpotFilledFollowUp(client, eventId, interaction.guild);
     }
   }
 });
@@ -3227,4 +3469,8 @@ export {
   processDueLobbyThreads,
   ensureEventLobbyThread,
   processDueCheckinReprompts,
+  maybePostOpenSpotFilledFollowUp,
+  findLfgChannel,
+  syncLfgPost,
+  processDueLfgHourPosts,
 };
